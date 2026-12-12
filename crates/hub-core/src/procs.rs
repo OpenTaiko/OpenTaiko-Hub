@@ -60,7 +60,7 @@ pub(crate) fn without_appimage_entries(list: &std::ffi::OsStr) -> std::ffi::OsSt
 fn strip_entries(list: &[u8], prefix: Option<&[u8]>) -> Vec<u8> {
     let kept: Vec<&[u8]> = list
         .split(|&b| b == b':')
-        .filter(|entry| !entry.is_empty() && prefix.map_or(true, |prefix| !entry.starts_with(prefix)))
+        .filter(|entry| !entry.is_empty() && prefix.is_none_or(|prefix| !entry.starts_with(prefix)))
         .collect();
     kept.join(&b':')
 }
