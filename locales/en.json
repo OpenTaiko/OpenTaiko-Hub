@@ -1,0 +1,680 @@
+{
+  "common": {
+    "fetch_error": "Could not reach the server. Check your connection, then try again.",
+    "retry": "Retry",
+    "reload": "Reload",
+    "cancel": "Cancel",
+    "clear": "Clear"
+  },
+  "dl": {
+    "error": {
+      "failed_abort": "Download failed, aborting"
+    }
+  },
+  "nav": {
+    "home": "Home",
+    "songlist": "Songlist",
+    "tools": "Tools",
+    "secrets": "Secrets",
+    "information": "Information",
+    "links": "Links",
+    "themes": "Settings",
+    "tooltip": {
+      "home": "Manage OpenTaiko and the OpenTaiko Hub.",
+      "songlist": "Update your OpenTaiko songs and download the latest ones.",
+      "tools": "Tools that can improve your OpenTaiko experience.",
+      "secrets": "???",
+      "information": "To consult the changelogs, the documentation, or for troubleshooting.",
+      "links": "Check out OpenTaiko's socials and websites!",
+      "themes": "Theme and language of the OpenTaiko Hub.",
+      "github": "View the OpenTaiko Hub source code."
+    }
+  },
+  "instances": {
+    "label": "Instance",
+    "manage": "Manage",
+    "title": "OpenTaiko instances",
+    "none": "No OpenTaiko instance yet. Use \"Manage\" to create a new one or attach an existing folder.",
+    "active": "Active",
+    "set_active": "Select",
+    "attach": "Attach existing folder",
+    "create": "Create new instance",
+    "create_name_placeholder": "New instance name...",
+    "detach": "Detach",
+    "rename": "Rename",
+    "detach_note": "Detaching only removes the instance from this list; no files are deleted.",
+    "open_folder": "Open folder",
+    "col": {
+      "name": "Name",
+      "path": "Folder",
+      "channel": "Type",
+      "version": "Version",
+      "actions": "Actions"
+    },
+    "channel": {
+      "stable": "Stable",
+      "experimental": "Experimental",
+      "empty": "No build"
+    },
+    "error": {
+      "attach_failed": "Failed to attach the folder: {error}",
+      "create_failed": "Failed to create the instance: {error}"
+    },
+    "success": {
+      "attached": "Attached \"{name}\"",
+      "created": "Created \"{name}\"",
+      "detached": "Detached \"{name}\""
+    },
+    "picker": {
+      "title": "Choose a build to install",
+      "install": "Install",
+      "stable_desc": "Official GitHub release.",
+      "indev_desc": "Built locally from the dev branch (needs the .NET SDK 8).",
+      "prerelease_desc": "Pre-release from GitHub."
+    }
+  },
+  "home": {
+    "label": {
+      "current_version": "Current OpenTaiko version:",
+      "latest_version": "Latest OpenTaiko version:",
+      "latest_experimental": "Latest experimental build:",
+      "current_os": "Current OS:",
+      "no_version_found": "No valid OpenTaiko version found"
+    },
+    "button": {
+      "reload": "Reload",
+      "check_updates": "Check for updates",
+      "launch": "Launch OpenTaiko",
+      "update": "Update OpenTaiko",
+      "redownload": "Redownload OpenTaiko",
+      "rebuild": "Rebuild",
+      "retry": "Retry",
+      "install": "Install a build...",
+      "change_build": "Change build"
+    },
+    "warn": {
+      "newer_release": "OpenTaiko {version} is available: use “{button}” to install it.",
+      "skin_update": "(Updating will require a skin update)",
+      "skin_update_confirm": "Your installed skins will need an update too after this one. Update OpenTaiko now?",
+      "redownload_confirm": "Download OpenTaiko {version} again and reinstall it in this instance?"
+    },
+    "hint": {
+      "first_start": "Be sure to download a skin (\"Skins\" tab) and songs (\"Songlist\" tab) before first starting the game!",
+      "experimental": "Experimental builds already include skins and characters, you can play right away!"
+    },
+    "experimental": {
+      "unavailable": "No experimental build is currently available",
+      "requires_dotnet": "Building experimental versions requires the .NET SDK 8 or later. Install it, then try again.",
+      "update_available": "A new experimental build is available!",
+      "up_to_date": "This experimental build is up to date.",
+      "stage": {
+        "check_sdk": "Checking the .NET SDK...",
+        "fetch": "Fetching branch information...",
+        "download": "Downloading the source code...",
+        "extract": "Extracting the source code...",
+        "build": "Building OpenTaiko (this can take several minutes)...",
+        "install": "Installing the build..."
+      }
+    },
+    "error": {
+      "launch": "Error executing app: {error}",
+      "game_exited": "OpenTaiko closed right after starting ({reason}). {detail}",
+      "game_crashed": "OpenTaiko stopped unexpectedly after {mins} min ({reason}). {detail}",
+      "game_code": "exit code {code}",
+      "game_signal": "killed by signal {signal}",
+      "already_downloading": "Currently already downloading",
+      "fetch_release": "Failed to fetch latest OpenTaiko release: {error}",
+      "build_failed": "Building OpenTaiko failed: {error}. See the build output below.",
+      "download_failed": "Failed to download OpenTaiko: {error}",
+      "instance_busy": "Another task is still writing into this instance. Wait for it to finish, then try again.",
+      "branch_head": "Could not find the latest version of the experimental branch",
+      "build_exit": "The build stopped with error code {code}",
+      "incomplete_build": "The installed build is incomplete (missing game files), please reinstall it."
+    },
+    "success": {
+      "unzipping": "Download complete, now unzipping...",
+      "installing": "Unzip complete, now installing...",
+      "installed": "Download and installation complete"
+    },
+    "tab": {
+      "overview": "Overview"
+    },
+    "first_run_text": "OpenTaiko is not installed yet.",
+    "first_run_install": "Install OpenTaiko",
+    "first_run_folder": "It will be installed in {folder}"
+  },
+  "docs": {
+    "title": "Documentation",
+    "not_found": "This OpenTaiko build does not include local documentation.",
+    "not_found_hint": "Update or rebuild this instance to get a build that ships with its documentation.",
+    "open_hint": "This build's documentation opens in your web browser.",
+    "open": "Open the documentation",
+    "open_failed": "Could not open the documentation: {error}"
+  },
+  "saves": {
+    "tab": "Saves",
+    "title": "Save data",
+    "description": "Export a save, or import one into a slot. Imported saves are merged.",
+    "current_version": "Save database version:",
+    "no_saves": "No save data yet (launch the game once to create it).",
+    "import": "Import",
+    "export": "Export",
+    "hint": "Do not import while the game is running.",
+    "col": {
+      "player": "Player",
+      "slot": "Slot",
+      "uid": "Unique id"
+    },
+    "slot_reserve": "Reserve",
+    "slot_n": "Slot {n}",
+    "success": {
+      "export": "Exported the save \"{name}\".",
+      "rebind": "Moved the save \"{name}\".",
+      "rebind_swap": "Swapped the saves \"{a}\" and \"{b}\".",
+      "imported_into": "Imported \"{name}\" into {slot}.",
+      "created": "Created the save \"{name}\".",
+      "deleted": "Deleted the save \"{name}\"."
+    },
+    "error": {
+      "timeout": "Reading the save database took too long.",
+      "no_db": "This instance has no save database yet.",
+      "game_running": "Close OpenTaiko before changing its saves: the game would overwrite the change when it exits.",
+      "load": "Could not read the save database.",
+      "invalid_file": "Not a valid OpenTaiko save file.",
+      "export": "Failed to export the save: {error}",
+      "import": "Failed to import the save: {error}",
+      "rebind": "Failed to change the save slot: {error}",
+      "create": "Failed to create the save: {error}",
+      "delete": "Failed to delete the save: {error}",
+      "newer": "This save ({imported}) is newer than the database ({current}). Update the game first."
+    },
+    "rebind_hint": "Change slot (swaps with the occupant).",
+    "confirm_title": "Import save",
+    "confirm_import": "Merge \"{imported}\" into {slot} (\"{current}\")?",
+    "create": "New save",
+    "new_name": "New player",
+    "delete": "Delete save",
+    "confirm_delete_title": "Delete save",
+    "confirm_delete": "Delete the save \"{name}\"? This cannot be undone."
+  },
+  "hub": {
+    "status": {
+      "outdated": "Your OpenTaiko Hub installation is out of date.",
+      "up_to_date": "Your OpenTaiko Hub installation is up to date!",
+      "checking": "Checking for updates...",
+      "fetch_failed": "Failed to check for updates."
+    },
+    "button": {
+      "update": "Update OpenTaiko Hub to {version}"
+    },
+    "warn": {
+      "outdated_toast": "Your OpenTaiko Hub installation is out of date.<br>Please click the \"Update OpenTaiko Hub\" button."
+    },
+    "error": {
+      "fetch": "Failed to fetch latest OpenTaiko Hub release: {error}"
+    }
+  },
+  "songs": {
+    "box": {
+        "language": "Language",
+        "genre_help": "The game uses this to unlock content.",
+        "title": "Folder settings",
+        "official_locked": "OpenTaiko soundtrack folder, kept in sync by the Hub.",
+        "name": "Name shown in game",
+        "genre": "Genre",
+        "description": "Description (3 lines)",
+        "line": "Line {n}",
+        "colors": "Colours",
+        "box_color": "Box",
+        "back_color": "Back",
+        "bg_color": "Background",
+        "fore_color": "Text",
+        "appearance": "Appearance",
+        "box_type": "Box type",
+        "bg_type": "Background type",
+        "box_chara": "Character",
+        "scene": "Scene preset",
+        "translations": "Translated names",
+        "others": "Other settings ({count})",
+        "others_note": "These are kept exactly as they are when you save.",
+        "clear": "Clear",
+        "jacket": "Folder image",
+        "jacket_hint": "Shown on the box in game. PNG, JPG or WebP.",
+        "jacket_pick": "Choose image...",
+        "jacket_saved": "Saved as {name}",
+        "jacket_failed": "Could not set the image: {error}",
+      "discard_title": "Unsaved changes",
+      "discard_message": "The folder settings have changes that are not saved. Discard them?",
+      "discard": "Discard"
+    },
+    "folder": {
+        "loading": "The songs are currently loading.",
+        "name_taken": "\"{name}\" already exists here.",
+        "not_downloaded": "This folder is not downloaded yet.",
+        "new_folder": "New folder",
+        "new_subfolder": "New subfolder",
+        "new_prompt": "Name of the new folder",
+        "new_placeholder": "For example: My charts",
+        "create": "Create",
+        "created": "Created \"{name}\"",
+        "create_failed": "Could not create the folder: {error}",
+        "delete": "Delete",
+        "delete_confirm": "Delete \"{name}\"{count, plural, =0 {?} one { and the song in it?} other { and the # songs in it?}} This cannot be undone.",
+        "delete_song_confirm": "Delete \"{name}\"? This cannot be undone.",
+        "deleted": "Deleted \"{name}\"",
+        "delete_failed": "Could not delete: {error}",
+        "box_missing": "no box.def yet",
+        "box_loading": "Loading...",
+        "save_box": "Save",
+        "unsaved": "unsaved changes",
+        "box_saved": "box.def saved",
+        "box_save_failed": "Could not save box.def: {error}",
+        "drop_hint": "Drop chart .zip files here to add them to this folder",
+        "browse_zip": "Choose files...",
+        "importing": "Adding charts...",
+        "imported": "Added {count, plural, one {# song} other {# songs}}",
+        "import_rejected": "Not a chart archive: {names}",
+        "import_failed": "Could not add the charts: {error}",
+        "drop_needs_folder": "Select one of your own folders first, then drop the files into it."
+    },
+    "start": {
+        "title": "Your library is empty",
+        "body": "Download the OpenTaiko songs to get started, or drop your own charts into the songs folder."
+    },
+    "detail": {
+        "help_title": "Pick a song to see its details",
+        "help_installed": "Installed and up to date",
+        "help_available": "Available to download",
+        "help_outdated": "A newer version exists",
+        "help_custom": "Your own chart",
+        "help_hint": "Open a folder to browse it, or use Get to download everything it is missing.",
+        "get_size": "Download ({size})",
+        "open_song_folder": "Open folder",
+        "set_jacket": "Set jacket",
+      "website": "Website"
+    },
+    "course": {
+        "easy": "Easy",
+        "normal": "Normal",
+        "hard": "Hard",
+        "oni": "EX",
+        "edit": "EXEX",
+        "tower": "Tower",
+        "dan": "Dan"
+    },
+    "scope": {
+        "all": "All",
+        "installed": "Installed",
+        "updates": "Updates"
+    },
+    "library": {
+        "title": "Song library",
+        "summary": "{installed} of {total, plural, one {# song} other {# songs}} installed",
+        "get_everything": "Get all {count}",
+        "updates_waiting": "{count} to update",
+        "search": "Search songs and folders..."
+    },
+    "status": {
+      "installed_short": "Installed",
+      "not_downloaded": "Not downloaded",
+      "up_to_date": "Up-to-date",
+      "outdated": "Outdated"
+    },
+    "button": {
+      "update": "Update",
+      "open_folder": "Open songs folder"
+    },
+    "scan": {
+      "progress": "Scanning songs... ({count} found)"
+    },
+    "tree": {
+      "show_more": "Show {count} more",
+      "get_n": "Get {count}",
+      "nothing_here": "Nothing here matches the current filter.",
+      "installed_of": "{installed} / {total} installed",
+      "no_match": "No song matches this search.",
+      "open_folder_tip": "Open this folder",
+      "custom": "Custom",
+      "all_updated": "Everything is up to date.",
+      "none_installed": "No song is installed yet."
+    },
+    "migrate": {
+      "banner": "{count, plural, one {# song folder was} other {# song folders were}} found inside \"{instance}\". {count, plural, one {Transfer it} other {Transfer them}} to the shared Songs library?",
+      "button": "Transfer songs",
+      "later": "Later",
+      "modal_title": "Transfer songs from \"{instance}\"",
+      "summary_new": "{count, plural, one {# new song folder} other {# new song folders}} will be added to the shared library.",
+      "summary_identical": "{count, plural, one {# identical song folder} other {# identical song folders}} will be removed from this instance.",
+      "summary_blocked": "{count, plural, one {# song folder will be added} other {# song folders will be added}} under a new folder name, because the shared library already uses the same path for another folder:",
+      "nothing": "This instance has no charts to transfer.",
+      "conflicts_title": "Conflicts ({count})",
+      "conflicts_hint": "These songs already exist in the shared library with different content. Choose which version to keep.",
+      "col_global": "Shared library",
+      "col_instance": "This instance",
+      "bulk_keep_global": "Keep shared for all",
+      "bulk_use_instance": "Use instance for all",
+      "hash": "Hash",
+      "edited": "Edited",
+      "apply": "Apply",
+      "applied": "Transfer complete: {moved} added, {replaced} replaced, {discarded} discarded.",
+      "error": "Failed to transfer the songs: {error}"
+    },
+    "metadata": {
+      "updated": "Updated {count, plural, one {# genre folder} other {# genre folders}}"
+    },
+    "error": {
+      "audio_missing": "{name} is no longer in this song's folder.",
+      "open_folder": "Could not open the folder: {error}",
+      "scanning": "Cannot download songs while local folders are being scanned",
+      "audio_failed": "Could not read this song's audio: {error}",
+      "scan_failed": "Failed to scan the songs library: {error}"
+    },
+    "success": {
+      "download_complete": "Download complete"
+    },
+    "duplicates": {
+      "banner": "{count, plural, one {# empty duplicate folder} other {# empty duplicate folders}} in \"{instance}\". {count, plural, one {Remove it?} other {Remove them?}}",
+      "button": "Clean up",
+      "success": "Removed {count, plural, one {# duplicate folder} other {# duplicate folders}}.",
+      "error": "Failed to remove the duplicate folders: {error}"
+    }
+  },
+  "assets": {
+    "update_skin": {
+      "title": "Update {name}?",
+      "message": "The installed version of {name} is deleted before the new one is downloaded, so none of its old files are left behind. Any changes you made in its folder will be lost."
+    },
+    "tab": {
+      "skins": "Skins",
+      "characters": "Characters",
+      "puchicharas": "Puchicharas"
+    },
+    "col": {
+      "asset": "Asset",
+      "version": "Version",
+      "resolution": "Resolution",
+      "author": "Author",
+      "size": "Size",
+      "status": "Status"
+    },
+    "button": {
+      "bulk_download": "Bulk download"
+    },
+    "type": {
+      "skins": "Skins",
+      "characters": "Characters",
+      "puchicharas": "Puchicharas"
+    },
+    "experimental": {
+      "blocked_title": "Not available for experimental builds",
+      "blocked_text": "Experimental builds already include their own skins, characters and puchicharas."
+    },
+    "error": {
+      "scanning": "Cannot download {type} while local folders are being scanned",
+      "zip_not_found": "The skin package could not be found on the server. Please try again in 5 minutes. If the issue persists, please contact the OpenTaiko Team.",
+      "instance_busy": "OpenTaiko is being installed into this instance. Wait for it to finish, then try again."
+    },
+    "success": {
+      "all_up_to_date": "All {type} are already up-to-date",
+      "download_complete": "Download complete"
+    }
+  },
+  "asset_cell": {
+    "scanning": "Scanning...",
+    "not_downloaded": "Not downloaded",
+    "button": {
+      "download": "Download",
+      "redownload": "Redownload",
+      "update": "Update"
+    }
+  },
+  "hof": {
+    "website_link": "View on OpenTaiko website",
+    "no_scores": "No scores recorded yet.",
+    "max_list_points": "Max list points",
+    "col": {
+      "rank": "Rank",
+      "player": "Player",
+      "score": "Score",
+      "grade": "Grade",
+      "good": "Good",
+      "ok": "OK",
+      "bad": "Bad",
+      "list_points": "List pts",
+      "video": "Video",
+      "status": "Status"
+    },
+    "video_link": "Watch",
+    "close": "Close",
+    "status": {
+      "perfect": "Perfect",
+      "full_combo": "Full Combo",
+      "clear": "Clear"
+    },
+    "modal_title": "Hall of Fame: {title} ({course} #{rank})",
+    "crown": "Hall of Fame"
+  },
+  "version_chip": {
+    "incompatible": "Not compatible with the current OpenTaiko version",
+    "outdated": "Might be outdated, use with caution",
+    "update_game": "Be sure to update your OpenTaiko version as well to prevent compatibility issues"
+  },
+  "player": {
+    "play": "play",
+    "pause": "pause",
+    "position": "Position"
+  },
+  "info": {
+    "tab": {
+      "changelog_game": "Changelogs (Game)",
+      "changelog_hub": "Changelogs (Hub)",
+      "troubleshooting": "Troubleshooting",
+      "credits": "Credits"
+    },
+    "legend": {
+      "title": "In case you're a bit lost...",
+      "feat": "Stands for \"Feature\". Used for feature additions.",
+      "enhancement": "Update to an existing feature.",
+      "fix": "Should be self-explanatory.",
+      "fix_note": "(Note: [Fix] and [BugFix] are used interchangeably.)",
+      "chore": "Changes that aren't a bugfix, nor a feature addition.",
+      "i18n": "Stands for internationalization.",
+      "theme": "For OpenTaiko Hub theme additions, and changes."
+    },
+    "troubleshoot": {
+      "title": "Support / Bug report",
+      "intro": "If you encounter an issue or are searching for support about OpenTaiko, please refer to the following links:",
+      "discord": "OpenTaiko Discord's #support channel",
+      "github": "Github issues section",
+      "logs_hint": "If the Hub itself misbehaves, attach OpenTaiko-Hub.log from this folder to your report.",
+      "open_logs": "Open the log folder",
+      "note": "Note: Be sure to do your own research before asking as the issue might have been treated before, be sure to check Discord's #often_asked_question channel too."
+    },
+    "versioning": {
+      "title": "Skin / Asset versioning",
+      "compat": "All the numbers up to the minor update number (ie. v[0.6.0].2) need to match between a skin and a game version in order to be compatible.",
+      "optional": "It is not mandatory for some asset (character/puchichara) updates as they do not necessarily follow the strict versioning patterns skins do.",
+      "revision": "The revision number (ie. v0.6.0.[2]) is incremented at each game/skin update that do not imply mandatory changes and do not need to match.",
+      "example": "Example: a skin with a 0.6.1.3 version number will work with any OpenTaiko version from 0.6.1.0 and will stop to be compatible from 0.6.2.0.",
+      "stable": "Skins for 0.7.0.0 and later are always compatible as long as you are on the latest game version. API calls getting deprecated will be mentioned in the docs, but they should remain usable, even though their use is not recommended.",
+      "wip": "This section will be completed in future OpenTaiko Hub updates depending on found issues."
+    },
+    "error": {
+      "changelog": "Failed to load changelog.",
+      "credits": "Failed to load credits information.",
+      "generic": "Error: {error}"
+    }
+  },
+  "links": {
+    "section": {
+      "socials": "Socials/GitHub",
+      "websites": "Websites"
+    },
+    "discord_en": "Official English Discord Server",
+    "discord_ja": "Official Japanese Discord Server",
+    "youtube": "Official YouTube Channel",
+    "bluesky": "Official Bluesky Account",
+    "twitter": "Official Twitter/X Account",
+    "source_main": "Main OpenTaiko Source Code",
+    "source_hub": "OpenTaiko Hub Source Code",
+    "github_org": "GitHub Organization",
+    "website": "Official OpenTaiko Website",
+    "blog": "Official OpenTaiko Blog",
+    "wiki": "Official OpenTaiko Wiki",
+    "open_failed": "Could not open the link: {error}"
+  },
+  "tools": {
+    "tab": {
+      "charting": "Charting",
+      "lyrics": "Lyrics",
+      "submit": "Submit your content!"
+    },
+    "charting": {
+      "primary": "Primary resources:",
+      "tutorial": {
+        "title": "Taiko .TJA Charting Tutorial",
+        "subtitle": "Charting tutorial by ugyuu."
+      },
+      "peepo_dl": "Download PeepoDrumKit:",
+      "additional": "Additional resources:"
+    },
+    "lyrics": {
+      "dl": "Lyric editor"
+    },
+    "submit": {
+      "soundtrack": "OpenTaiko soundtrack"
+    },
+    "card": {
+      "peepo_origin": {
+        "subtitle": "Original Latest",
+        "text": "The original version by samyuu, for regular charts without the experimental features."
+      },
+      "peepo_optk": {
+        "subtitle": "OpenTaiko Team Latest",
+        "text": "The version continued by Komi and OpenTaiko Team members, adding experimental features supported by OpenTaiko and enhancing regular editing."
+      },
+      "peepo_preview": {
+        "subtitle": "OpenTaiko Team Latest (Preview)",
+        "text": "Preview of next OpenTaiko Team version by IID, adding more experimental features."
+      },
+      "peepo_sdl3": {
+        "subtitle": "OpenTaiko Team Latest (SDL3 Port)",
+        "text": "The cross-platform SDL3 port by Steve-xmh, with features selected by IID for next OpenTaiko Team versions."
+      },
+      "tja_tools": {
+        "title": "TJA Tools",
+        "subtitle": "WHMHammer's fork",
+        "text": "Visualize your charts and check stats about them on the go!"
+      },
+      "arrow_vortex": {
+        "title": "Arrow Vortex",
+        "subtitle": "Official Latest",
+        "text": "The recommended tool to sync your charts trouble free!"
+      },
+      "subtitle_edit": {
+        "title": "Subtitle Edit",
+        "subtitle": "Official Latest",
+        "text": "The recommended tool to make VTT files for your charts!"
+      },
+      "submission": {
+        "title": "Song submission form",
+        "subtitle": "For your songs",
+        "text": "You can submit your songs here for the OpenTaiko soundtrack! Charts are usually made within 2 weeks if the song is accepted."
+      },
+      "suggestion": {
+        "title": "Song suggestion form",
+        "subtitle": "For other artists",
+        "text": "You can recommand artists here whose songs you think would fit for OpenTaiko!"
+      }
+    }
+  },
+  "themes": {
+    "title": "Select a theme.",
+    "optgroup": {
+      "optk": "OpenTaiko Hub themes:",
+      "skeleton": "Skeleton preset themes:"
+    },
+    "preview": {
+      "title": "Welcome to the OpenTaiko Hub Themes tab!",
+      "color": "Color preview",
+      "accents": "Theme accents:",
+      "accent_primary": "Primary accent",
+      "accent_secondary": "Secondary accent",
+      "accent_tertiary": "Tertiary accent",
+      "buttons": "Button colors:",
+      "btn_action": "Action",
+      "btn_download": "Download",
+      "btn_repeat": "Repeat",
+      "btn_error": "Destructive/Error",
+      "notifs": "Notifications:",
+      "notif_success": "Success",
+      "notif_warning": "Warning",
+      "notif_error": "Error"
+    },
+    "credits": {
+      "title": "Theme credits",
+      "text": "All theme credits can be found here:"
+    },
+    "mode": {
+      "dark": "Dark",
+      "light": "Light",
+      "current": "Current Mode: {mode}"
+    }
+  },
+  "lang": {
+    "label": "Language",
+    "en": "English",
+    "ja": "日本語",
+    "zh_Hans": "中文 (简体)",
+    "zh_Hant": "中文 (繁體)",
+    "fr": "Français",
+    "es": "Español",
+    "de": "Deutsch",
+    "nl": "Nederlands",
+    "ko": "한국어",
+    "ru": "Русский"
+  },
+  "jobs": {
+    "busy": "Working",
+    "close_title": "Still working",
+    "close_message": "A download or build is still running. Closing the Hub stops it.",
+    "close": "Close",
+    "keep": "Keep open",
+    "cancelling": "Cancelling…",
+    "installing_into": "Installing into {name}",
+    "install_cancelled": "Install cancelled",
+    "dotnet_page": "Get .NET 8",
+    "instance_busy": "An install is running in this instance",
+    "closing": "Closing once the current step is done…"
+  },
+  "toast": {
+    "copy": "Copy details",
+    "copied": "Copied",
+    "open_logs": "Open log folder"
+  },
+  "errors": {
+    "rate_limited": "GitHub is limiting requests from your connection. Try again later.",
+    "not_found": "The file is missing on the server.",
+    "offline": "Could not reach the server. Check your internet connection.",
+    "disk_full": "The disk is full.",
+    "access_denied": "Access to a file was refused. If the game is running, close it and try again.",
+    "no_build_for_system": "This release has no download for {system}.",
+    "songs_link_failed": "Could not link the song library to {name}, so the game will not show its songs."
+  },
+  "bulk": {
+    "finishing": "Finishing the folders of the songs downloaded…",
+    "status": "Downloading {done} / {total} · {size} left",
+    "done": "Downloaded {count} of {total}",
+    "failed": "Downloaded {count} of {total}. Failed: {failed}",
+    "cancelled": "Cancelled. Downloaded {count} of {total}"
+  },
+  "files": {
+    "images": "Images",
+    "chart_archives": "Chart archives",
+    "optk_save": "OpenTaiko save"
+  },
+  "relocate": {
+    "moved": "OpenTaiko Hub now keeps its songs and games in {folder}. {count, plural, one {# folder was} other {# folders were}} moved there.",
+    "failed": "Some of the Hub's data could not be moved to {folder}, so songs or games may be missing. Copy the details to see what is left to move."
+  }
+}

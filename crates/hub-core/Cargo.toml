@@ -1,0 +1,44 @@
+[package]
+name = "hub-core"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+hub-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log = { workspace = true, features = ["std"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+reqwest.workspace = true
+dirs.workspace = true
+zip = "4.2.0"
+pelite = "0.10"
+md-5 = "0.10"
+sha1 = "0.10"
+hex = "0.4"
+encoding_rs = "0.8"
+memchr = "2"
+# folders in the file manager, links in the browser
+open.workspace = true
+# single_instance.rs: named pipe on Windows, unix socket elsewhere
+interprocess = "2"
+uuid = { version = "1", features = ["v4"] }
+# saves, Hall of Fame and artists databases
+rusqlite = { version = "0.44", features = ["bundled", "serialize"] }
+# local time of save backup names
+jiff = "1.1"
+
+# stopping a build's whole process group
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+# local server for the download tests
+tokio = { workspace = true, features = ["net"] }

@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = ["crates/hub-core", "crates/hub-model", "crates/hub-i18n", "crates/hub-app"]
+
+[workspace.package]
+version = "0.4.0"
+authors = ["OpenTaiko Team"]
+license = "MIT"
+repository = "https://github.com/OpenTaiko/OpenTaiko-Hub"
+edition = "2021"
+rust-version = "1.100"
+
+[workspace.dependencies]
+hub-core = { path = "crates/hub-core" }
+hub-model = { path = "crates/hub-model" }
+hub-i18n = { path = "crates/hub-i18n" }
+gpui-kit = "=0.13.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4"
+thiserror = "2"
+url = "2"
+tokio = { version = "1.51.1", features = ["fs", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "system-proxy"] }
+dirs = "6"
+sys-locale = "0.3"
+tempfile = "3"
+open = "5"
+
+# debug info is most of target/ size; our crates keep line tables
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

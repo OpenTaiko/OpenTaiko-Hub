@@ -1,0 +1,66 @@
+# installer and package config
+# run from the repo root: cargo packager -c packaging/Packager.toml --formats nsis (or deb,appimage)
+# paths are relative to this folder
+
+name = "OpenTaiko-Hub"
+productName = "OpenTaiko Hub"
+# same as [workspace.package] in Cargo.toml (tests/version.rs)
+version = "0.4.0"
+identifier = "com.opentaiko.hub"
+# registry key of the 0.3.x installs: Software\opentaiko\OpenTaiko Hub
+publisher = "opentaiko"
+description = "Update manager and launcher for OpenTaiko"
+authors = ["OpenTaiko Team"]
+homepage = "https://github.com/OpenTaiko/OpenTaiko-Hub"
+category = "Game"
+beforePackagingCommand = "cargo build --release --locked -p OpenTaiko-Hub"
+binariesDir = "../target/release"
+outDir = "../target/packager"
+icons = [
+  "icons/32x32.png",
+  "icons/128x128.png",
+  "icons/128x128@2x.png",
+  "icons/icon.png",
+  "icons/icon.ico",
+]
+
+[[binaries]]
+path = "OpenTaiko-Hub"
+main = true
+
+[nsis]
+template = "windows/installer.nsi"
+installMode = "currentUser"
+headerImage = "icons/installheader.bmp"
+sidebarImage = "icons/installbanner.bmp"
+installerIcon = "icons/installicon.ico"
+
+[deb]
+# also used by the AppImage
+desktopTemplate = "linux/OpenTaiko-Hub.desktop"
+section = "games"
+depends = [
+  "libxkbcommon0",
+  "libxkbcommon-x11-0",
+  "libxcb1",
+  "libx11-6",
+  "libwayland-client0",
+  "libvulkan1",
+  "libegl1",
+  "libfontconfig1",
+  "libfreetype6",
+  "libasound2 | libasound2t64",
+  "xdg-utils",
+  "xdg-desktop-portal",
+]
+
+[appimage]
+# left to the system: graphics drivers and the sound server need the host's copies
+excludedLibs = [
+  "libwayland-*",
+  "libvulkan*",
+  "libGL*",
+  "libEGL*",
+  "libxkbcommon*",
+  "libasound*",
+]

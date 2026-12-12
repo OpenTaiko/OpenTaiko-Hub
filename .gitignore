@@ -130,13 +130,9 @@ dist
 .pnp.*
 
 
-.svelte-kit
-build
-
-# Vite bundles vite.config.js into a temporary file and normally deletes it; it is
-# left behind when the process is killed before cleanup
-vite.config.*.timestamp-*
-
-# Data of development builds (instances, songs, logs): see src-tauri/src/devdata.rs
+# Data of development builds (instances, songs, logs): see crates/hub-core/src/devdata.rs
 /dev-hub/
 /audit
+
+# cargo workspace output
+/target/

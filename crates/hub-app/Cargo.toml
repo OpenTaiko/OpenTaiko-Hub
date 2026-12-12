@@ -1,0 +1,51 @@
+[package]
+name = "OpenTaiko-Hub"
+description = "Update manager and launcher for OpenTaiko"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition = "2024"
+rust-version.workspace = true
+
+[lib]
+name = "hub_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "OpenTaiko-Hub"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+hub-core.workspace = true
+hub-i18n.workspace = true
+hub-model.workspace = true
+futures = "0.3"
+log.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+jiff = "1.1"
+rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
+
+# folder dialog; on Linux through the desktop portal, no GTK
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio", "wayland"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
+rfd = { version = "0.16", default-features = false }
+
+# dark title bar
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+# exe icon and version info (build.rs)
+[build-dependencies]
+embed-resource = "3"
