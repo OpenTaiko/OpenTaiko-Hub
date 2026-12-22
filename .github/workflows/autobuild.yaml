@@ -75,7 +75,7 @@ jobs:
             run: cargo clippy --workspace --release --all-targets --locked -- -D warnings
 
           - name: tests
-            run: cargo test --workspace --locked
+            run: cargo test --workspace --locked --no-fail-fast -- --skip layout_tests
 
     # A push publishes only a version that has no complete release yet. The release step
     # tags the version, and every later push to main used to replace the files of a

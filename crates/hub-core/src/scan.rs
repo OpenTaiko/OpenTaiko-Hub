@@ -13,6 +13,7 @@ use crate::guard::Guard;
 use crate::library::blocking;
 use crate::{Error, Result};
 
+use hub_model::library::compare_names;
 pub use hub_model::types::{ScanResult, ScannedDifficulty, ScannedGenre, ScannedSong, TowerSide};
 
 /// A scan report, for live display.
@@ -363,16 +364,16 @@ impl Scan<'_> {
         self.report();
         let Ok(entries) = std::fs::read_dir(&dir) else { return };
 
-        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
         let mut charts: Vec<(PathBuf, Option<Stamp>)> = Vec::new();
         let (mut unique_id, mut box_def, mut preimage) = (None, None, None);
         for entry in entries.flatten() {
             let Ok(file_type) = entry.file_type() else { continue };
+            let file_name = entry.file_name().to_string_lossy().into_owned();
             if file_type.is_dir() {
-                subdirs.push(entry.path());
+                subdirs.push((file_name, entry.path()));
                 continue;
             }
-            let file_name = entry.file_name().to_string_lossy().into_owned();
             let name = file_name.to_lowercase();
             if name == "uniqueid.json" {
                 // the exact name first, where both can exist
@@ -422,7 +423,8 @@ impl Scan<'_> {
                 return;
             }
         }
-        for sub in subdirs {
+        subdirs.sort_by(|a, b| compare_names(&a.0, &b.0));
+        for (_, sub) in subdirs {
             self.walk(sub);
         }
     }
@@ -947,6 +949,18 @@ mod tests {
             assert_eq!(songs.len(), 1);
             assert_eq!(streamed, if stream { 1 } else { 0 });
         }
+    }
+
+    // linux lists a folder in no order; windows puts "_" after the letters
+    #[test]
+    fn folders_are_walked_in_name_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["b", "A", "_c", "Song 10", "Song 02"] {
+            write(&tmp.path().join(format!("Mine/{name}/a.tja")), "TITLE:Song\n");
+        }
+        let (songs, _, _) = collect_tree(tmp.path(), &ScanCache::default(), false, &mut |_| {});
+        let names: Vec<_> = songs.iter().map(|s| s.rel_path.as_str()).collect();
+        assert_eq!(names, ["Mine/_c", "Mine/A", "Mine/b", "Mine/Song 02", "Mine/Song 10"]);
     }
 
     #[test]
