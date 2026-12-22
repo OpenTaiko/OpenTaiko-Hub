@@ -1,32 +1,20 @@
-//! Message syntax: arguments, plural, select, number, apostrophe quoting.
+//! Message syntax: `{name}` arguments and `{count, plural, ..}`.
 
-use crate::plural::{self, Category};
+use hub_model::format::format_number;
+
+use crate::plural;
 use crate::Arg;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Node {
     Lit(String),
     Arg(String),
-    // `{n, number}`, `{d, date}`, `{d, time}`
-    Number(String),
-    Raw(String),
+    // `#` in a plural branch
     Pound,
     Plural {
         name: String,
-        offset: f64,
         options: Vec<(String, Vec<Node>)>,
     },
-    Select {
-        name: String,
-        options: Vec<(String, Vec<Node>)>,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Parent {
-    Top,
-    Plural,
-    Select,
 }
 
 struct Parser {
@@ -41,16 +29,12 @@ pub(crate) fn parse(src: &str) -> PResult<Vec<Node>> {
         chars: src.chars().collect(),
         pos: 0,
     };
-    p.nodes(Parent::Top)
+    p.nodes(false)
 }
 
 impl Parser {
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, off: usize) -> Option<char> {
-        self.chars.get(self.pos + off).copied()
     }
 
     fn skip_ws(&mut self) {
@@ -82,8 +66,8 @@ impl Parser {
         Ok(self.chars[start..self.pos].iter().collect())
     }
 
-    // text and arguments up to a closing brace (branches) or the end (top level)
-    fn nodes(&mut self, parent: Parent) -> PResult<Vec<Node>> {
+    // text and arguments up to the end, or to a closing brace in a plural branch
+    fn nodes(&mut self, in_plural: bool) -> PResult<Vec<Node>> {
         let mut out = Vec::new();
         let mut lit = String::new();
         let flush = |lit: &mut String, out: &mut Vec<Node>| {
@@ -93,32 +77,13 @@ impl Parser {
         };
         while let Some(c) = self.peek() {
             match c {
-                '\'' => match self.peek_at(1) {
-                    Some('\'') => {
-                        lit.push('\'');
-                        self.pos += 2;
-                    }
-                    Some('{' | '}' | '<') => self.quoted(&mut lit),
-                    Some('#') if parent == Parent::Plural => self.quoted(&mut lit),
-                    _ => {
-                        lit.push('\'');
-                        self.pos += 1;
-                    }
-                },
+                '}' if in_plural => break,
                 '{' => {
                     flush(&mut lit, &mut out);
                     self.pos += 1;
                     out.push(self.argument()?);
                 }
-                '}' => {
-                    if parent == Parent::Top {
-                        lit.push('}');
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                '#' if parent == Parent::Plural => {
+                '#' if in_plural => {
                     flush(&mut lit, &mut out);
                     out.push(Node::Pound);
                     self.pos += 1;
@@ -133,92 +98,29 @@ impl Parser {
         Ok(out)
     }
 
-    // quoted run; the opening apostrophe is at `pos`
-    fn quoted(&mut self, lit: &mut String) {
-        self.pos += 1;
-        while let Some(c) = self.peek() {
-            if c == '\'' {
-                if self.peek_at(1) == Some('\'') {
-                    lit.push('\'');
-                    self.pos += 2;
-                } else {
-                    self.pos += 1;
-                    return;
-                }
-            } else {
-                lit.push(c);
-                self.pos += 1;
-            }
-        }
-    }
-
     // after the opening brace
     fn argument(&mut self) -> PResult<Node> {
         self.skip_ws();
         let name = self.ident()?;
         self.skip_ws();
-        match self.peek() {
-            Some('}') => {
-                self.pos += 1;
-                Ok(Node::Arg(name))
-            }
-            Some(',') => {
-                self.pos += 1;
-                self.skip_ws();
-                let kind = self.ident()?;
-                self.skip_ws();
-                match kind.as_str() {
-                    "number" | "date" | "time" => {
-                        if self.peek() == Some(',') {
-                            self.pos += 1;
-                            while self.peek().is_some_and(|c| c != '}') {
-                                self.pos += 1;
-                            }
-                        }
-                        self.expect('}')?;
-                        Ok(if kind == "number" {
-                            Node::Number(name)
-                        } else {
-                            Node::Raw(name)
-                        })
-                    }
-                    "plural" | "selectordinal" => {
-                        self.expect(',')?;
-                        self.skip_ws();
-                        let offset = self.offset()?;
-                        let options = self.options(Parent::Plural)?;
-                        Ok(Node::Plural { name, offset, options })
-                    }
-                    "select" => {
-                        self.expect(',')?;
-                        let options = self.options(Parent::Select)?;
-                        Ok(Node::Select { name, options })
-                    }
-                    other => Err(format!("unknown argument type '{other}'")),
-                }
-            }
-            _ => Err(format!("bad argument at {}", self.pos)),
-        }
-    }
-
-    fn offset(&mut self) -> PResult<f64> {
-        const KEY: &str = "offset:";
-        let rest: String = self.chars[self.pos..].iter().take(KEY.len()).collect();
-        if rest != KEY {
-            return Ok(0.0);
-        }
-        self.pos += KEY.len();
-        self.skip_ws();
-        let start = self.pos;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+        if self.peek() == Some('}') {
             self.pos += 1;
+            return Ok(Node::Arg(name));
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
-        text.parse().map_err(|_| "bad plural offset".to_string())
+        self.expect(',')?;
+        self.skip_ws();
+        let kind = self.ident()?;
+        if kind != "plural" {
+            return Err(format!("unknown argument type '{kind}'"));
+        }
+        self.skip_ws();
+        self.expect(',')?;
+        let options = self.options()?;
+        Ok(Node::Plural { name, options })
     }
 
     // `selector {message}` pairs up to the closing brace of the argument
-    fn options(&mut self, parent: Parent) -> PResult<Vec<(String, Vec<Node>)>> {
+    fn options(&mut self) -> PResult<Vec<(String, Vec<Node>)>> {
         let mut options: Vec<(String, Vec<Node>)> = Vec::new();
         loop {
             self.skip_ws();
@@ -233,7 +135,7 @@ impl Parser {
             let selector = self.ident()?;
             self.skip_ws();
             self.expect('{')?;
-            let body = self.nodes(parent)?;
+            let body = self.nodes(true)?;
             self.expect('}')?;
             options.push((selector, body));
         }
@@ -255,103 +157,47 @@ fn as_number(arg: &Arg) -> Option<f64> {
     }
 }
 
-fn as_text(arg: &Arg) -> String {
-    match arg {
-        Arg::Str(s) => s.clone(),
-        Arg::Num(n) => plural::plain_number(*n),
-    }
-}
-
 pub(crate) fn render(nodes: &[Node], locale: &str, args: &[(&str, Arg)]) -> String {
     let mut out = String::new();
-    write(nodes, locale, args, None, &mut out);
+    write(nodes, locale, args, 0.0, &mut out);
     out
 }
 
-fn write(nodes: &[Node], locale: &str, args: &[(&str, Arg)], pound: Option<f64>, out: &mut String) {
+// `count`: value of the plural around `nodes`
+fn write(nodes: &[Node], locale: &str, args: &[(&str, Arg)], count: f64, out: &mut String) {
     for node in nodes {
         match node {
             Node::Lit(s) => out.push_str(s),
             Node::Arg(name) => match find(args, name) {
-                Some(a) => out.push_str(&as_text(a)),
-                None => {
-                    out.push('{');
-                    out.push_str(name);
-                    out.push('}');
-                }
+                Some(Arg::Str(s)) => out.push_str(s),
+                Some(Arg::Num(n)) => out.push_str(&n.to_string()),
+                None => out.push_str(&format!("{{{name}}}")),
             },
-            Node::Raw(name) => {
-                if let Some(a) = find(args, name) {
-                    out.push_str(&as_text(a));
-                }
-            }
-            Node::Number(name) => match find(args, name) {
-                Some(a) => match as_number(a) {
-                    Some(n) => out.push_str(&plural::format_number(locale, n)),
-                    None => out.push_str(&as_text(a)),
-                },
-                None => {
-                    out.push('{');
-                    out.push_str(name);
-                    out.push('}');
-                }
-            },
-            Node::Pound => match pound {
-                Some(n) => out.push_str(&plural::format_number(locale, n)),
-                None => out.push('#'),
-            },
-            Node::Plural { name, offset, options } => {
-                let value = find(args, name).and_then(as_number).unwrap_or(0.0);
-                let n = value - offset;
-                let exact = format!("={}", plural::plain_number(value));
-                let cat: Category = plural::category(locale, n);
-                let branch = options
+            // counts are whole numbers
+            Node::Pound => out.push_str(&format_number(count, 0, locale)),
+            Node::Plural { name, options } => {
+                let n = find(args, name).and_then(as_number).unwrap_or(0.0);
+                let exact = format!("={n}");
+                let category = plural::category(locale, n).name();
+                let branch = [exact.as_str(), category, "other"]
                     .iter()
-                    .find(|(s, _)| *s == exact)
-                    .or_else(|| options.iter().find(|(s, _)| s == cat.name()))
-                    .or_else(|| options.iter().find(|(s, _)| s == "other"));
+                    .find_map(|wanted| options.iter().find(|(s, _)| s == wanted));
                 if let Some((_, body)) = branch {
-                    write(body, locale, args, Some(n), out);
-                }
-            }
-            Node::Select { name, options } => {
-                let value = find(args, name).map(as_text).unwrap_or_default();
-                let branch = options
-                    .iter()
-                    .find(|(s, _)| *s == value)
-                    .or_else(|| options.iter().find(|(s, _)| s == "other"));
-                if let Some((_, body)) = branch {
-                    write(body, locale, args, pound, out);
+                    write(body, locale, args, n, out);
                 }
             }
         }
     }
 }
 
-// sample value for every argument of a message, used by tests
+// sample value for every argument of a message, plural counts first
 #[cfg(test)]
 pub(crate) fn sample_args(nodes: &[Node], out: &mut Vec<(String, Arg)>) {
-    fn put(out: &mut Vec<(String, Arg)>, name: &str, v: Arg, force: bool) {
-        if let Some(slot) = out.iter_mut().find(|(n, _)| n == name) {
-            if force {
-                slot.1 = v;
-            }
-        } else {
-            out.push((name.to_string(), v));
-        }
-    }
     for node in nodes {
         match node {
-            Node::Arg(n) | Node::Raw(n) => put(out, n, Arg::Str("X".into()), false),
-            Node::Number(n) => put(out, n, Arg::Num(2.0), true),
-            Node::Plural { name, options, .. } => {
-                put(out, name, Arg::Num(2.0), true);
-                for (_, body) in options {
-                    sample_args(body, out);
-                }
-            }
-            Node::Select { name, options } => {
-                put(out, name, Arg::Str("other".into()), true);
+            Node::Arg(n) => out.push((n.clone(), Arg::Str("X".into()))),
+            Node::Plural { name, options } => {
+                out.insert(0, (name.clone(), Arg::Num(2.0)));
                 for (_, body) in options {
                     sample_args(body, out);
                 }
@@ -366,10 +212,10 @@ pub(crate) fn sample_args(nodes: &[Node], out: &mut Vec<(String, Arg)>) {
 pub(crate) fn arg_names(nodes: &[Node], out: &mut std::collections::BTreeSet<String>) {
     for node in nodes {
         match node {
-            Node::Arg(n) | Node::Raw(n) | Node::Number(n) => {
+            Node::Arg(n) => {
                 out.insert(n.clone());
             }
-            Node::Plural { name, options, .. } | Node::Select { name, options } => {
+            Node::Plural { name, options } => {
                 out.insert(name.clone());
                 for (_, body) in options {
                     arg_names(body, out);
@@ -396,15 +242,8 @@ mod tests {
     }
 
     #[test]
-    fn apostrophes() {
+    fn apostrophes_and_a_stray_pound_are_text() {
         assert_eq!(fmt("fr", "l'instance {x}", &[("x", "A".into())]), "l'instance A");
-        assert_eq!(fmt("en", "it''s", &[]), "it's");
-        assert_eq!(fmt("en", "'{x}' stays", &[]), "{x} stays");
-        assert_eq!(fmt("en", "a '{' b", &[]), "a { b");
-        assert_eq!(
-            fmt("en", "{n, plural, other {'#' is #}}", &[("n", 2_i64.into())]),
-            "# is 2"
-        );
         assert_eq!(fmt("en", "100 #", &[]), "100 #");
     }
 
@@ -469,24 +308,6 @@ mod tests {
     }
 
     #[test]
-    fn select_and_number() {
-        let m = "{kind, select, a {Alpha} b {Beta} other {Other}}";
-        assert_eq!(fmt("en", m, &[("kind", "b".into())]), "Beta");
-        assert_eq!(fmt("en", m, &[("kind", "zzz".into())]), "Other");
-        assert_eq!(fmt("en", "{n, number}", &[("n", 1234.5_f64.into())]), "1,234.5");
-        assert_eq!(fmt("de", "{n, number}", &[("n", 1234.5_f64.into())]), "1.234,5");
-    }
-
-    #[test]
-    fn plural_offset() {
-        let m = "{n, plural, offset:1 =0 {nobody} =1 {one person} one {# other} other {# others}}";
-        assert_eq!(fmt("en", m, &[("n", 0_i64.into())]), "nobody");
-        assert_eq!(fmt("en", m, &[("n", 1_i64.into())]), "one person");
-        assert_eq!(fmt("en", m, &[("n", 2_i64.into())]), "1 other");
-        assert_eq!(fmt("en", m, &[("n", 4_i64.into())]), "3 others");
-    }
-
-    #[test]
     fn html_is_text() {
         assert_eq!(fmt("en", "a<br>b", &[]), "a<br>b");
     }
@@ -496,5 +317,7 @@ mod tests {
         assert!(parse("{n, plural, one {x}}").is_err());
         assert!(parse("{n").is_err());
         assert!(parse("{n, plural, other {x}").is_err());
+        // syntax the locale files do not use
+        assert!(parse("{kind, select, other {x}}").is_err());
     }
 }

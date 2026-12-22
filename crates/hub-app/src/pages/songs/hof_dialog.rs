@@ -1,8 +1,8 @@
 //! Hall of Fame scores of one chart.
 
 use gpui_kit::{
-    App, FontWeight, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    AnyElement, App, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, Styled as _, StyledText, Window,
     assets::IconName,
     component::{Icon, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex},
     div,
@@ -20,24 +20,28 @@ use hub_model::{
 
 use super::rows::{course_short, ld};
 use crate::{
-    i18n::{LocaleFonts as _, t, t_args},
-    pages::links::open_external,
-    theme::HubThemeExt as _,
+    browser::open_url,
+    components::{dialog::hub_dialog, external_link, pressable, table_card, table_header, table_row},
+    i18n::{t, t_args},
+    theme::{HubThemeExt as _, rgb},
 };
 
-/// Column widths; None takes the rest.
+/// Column widths, for the longest title of the ten languages; None takes the rest.
 const COLUMNS: [(&str, Option<f32>); 10] = [
-    ("hof.col.rank", Some(44.)),
+    ("hof.col.rank", Some(80.)),
     ("hof.col.player", None),
-    ("hof.col.score", Some(84.)),
-    ("hof.col.grade", Some(48.)),
-    ("hof.col.status", Some(92.)),
-    ("hof.col.good", Some(48.)),
-    ("hof.col.ok", Some(40.)),
-    ("hof.col.bad", Some(40.)),
-    ("hof.col.list_points", Some(64.)),
-    ("hof.col.video", Some(72.)),
+    ("hof.col.score", Some(112.)),
+    ("hof.col.grade", Some(80.)),
+    ("hof.col.status", Some(108.)),
+    ("hof.col.good", Some(80.)),
+    ("hof.col.ok", Some(52.)),
+    ("hof.col.bad", Some(72.)),
+    ("hof.col.list_points", Some(120.)),
+    ("hof.col.video", Some(100.)),
 ];
+
+const RAINBOW: [u32; 6] = [0xff0000, 0xff8800, 0xffff00, 0x00cc00, 0x0088ff, 0x8800ff];
+const GOLD: [u32; 5] = [0xb8860b, 0xffd700, 0xfffacd, 0xffd700, 0xb8860b];
 
 /// Page of the chart on the OpenTaiko website.
 pub fn website_url(unique_id: &str, course: Course) -> String {
@@ -47,7 +51,7 @@ pub fn website_url(unique_id: &str, course: Course) -> String {
     }
 }
 
-/// Grade letter colour; S and Ω stand in for the old shimmer.
+/// Grade letter colour.
 fn grade_color(grade: &str, cx: &App) -> Option<Hsla> {
     Some(match grade {
         "E" => ld(0x6b7280, 0xffffff, cx),
@@ -61,31 +65,46 @@ fn grade_color(grade: &str, cx: &App) -> Option<Hsla> {
     })
 }
 
-/// Status text and its colour; Perfect and Full Combo stand in for the old gradients.
-fn status_of(status: &str, cx: &App) -> (SharedString, Option<Hsla>) {
+/// Text coloured letter by letter: glyphs take no gradient.
+fn letters(text: SharedString, colors: &[u32]) -> AnyElement {
+    let count = text.chars().count();
+    let runs: Vec<_> = text
+        .char_indices()
+        .enumerate()
+        .map(|(i, (at, c))| {
+            let color = rgb(colors[i * colors.len() / count]);
+            (at..at + c.len_utf8(), HighlightStyle::color(color))
+        })
+        .collect();
+    div()
+        .font_weight(FontWeight::BOLD)
+        .child(StyledText::new(text).with_highlights(runs))
+        .into_any_element()
+}
+
+fn status_text(status: &str) -> AnyElement {
     match status {
-        "Perfect" => (t("hof.status.perfect"), Some(ld(0x8800ff, 0xc792ff, cx))),
-        "Full Combo" => (t("hof.status.full_combo"), Some(ld(0xb8860b, 0xffd700, cx))),
-        "Clear" => (t("hof.status.clear"), None),
-        "" => ("—".into(), None),
-        other => (other.to_string().into(), None),
+        "Perfect" => letters(t("hof.status.perfect"), &RAINBOW),
+        "Full Combo" => letters(t("hof.status.full_combo"), &GOLD),
+        "Clear" => t("hof.status.clear").into_any_element(),
+        "" => "—".into_any_element(),
+        other => other.to_string().into_any_element(),
     }
 }
 
-fn cell(width: Option<f32>) -> gpui_kit::Div {
-    let cell = div().px_1().py(px(3.)).min_w_0();
+fn cell(width: Option<f32>) -> Div {
+    let cell = div().px_2().py(px(3.)).min_w_0().truncate();
     match width {
         Some(w) => cell.flex_none().w(px(w)),
         None => cell.flex_1(),
     }
 }
 
-fn score_row(ix: usize, score: &HoFScore, locale: &str, cx: &App) -> gpui_kit::AnyElement {
+fn score_row(ix: usize, score: &HoFScore, locale: &str, cx: &App) -> AnyElement {
     let hub = cx.hub_theme();
     let grade = score.grade.to_uppercase();
-    let (status, status_color) = status_of(&score.status, cx);
     let video = safe_url(score.video_link.as_deref());
-    let values: [gpui_kit::AnyElement; 10] = [
+    let values: [AnyElement; 10] = [
         score.rank.to_string().into_any_element(),
         if score.player.is_empty() {
             "—".to_string()
@@ -99,38 +118,31 @@ fn score_row(ix: usize, score: &HoFScore, locale: &str, cx: &App) -> gpui_kit::A
             .when_some(grade_color(&grade, cx), |this, color| this.text_color(color))
             .child(grade.clone())
             .into_any_element(),
-        div()
-            .when_some(status_color, |this, color| {
-                this.text_color(color).font_weight(FontWeight::BOLD)
-            })
-            .child(status)
-            .into_any_element(),
+        status_text(&score.status),
         score.good_count.to_string().into_any_element(),
         score.ok_count.to_string().into_any_element(),
         score.bad_count.to_string().into_any_element(),
         format_number(score.list_points as f64, 0, locale).into_any_element(),
         match video {
-            Some(url) => h_flex()
-                .id(("hof-video", ix))
-                .gap(px(3.))
-                .items_center()
-                .cursor_pointer()
-                .text_color(hub.anchor())
-                .child(t("hof.video_link"))
-                .child(Icon::new(IconName::ExternalLink).size(px(11.)))
-                .on_click(move |_, _, cx| open_external(&url, cx))
-                .into_any_element(),
+            Some(url) => {
+                let link = h_flex()
+                    .id(("hof-video", ix))
+                    .gap(px(3.))
+                    .items_center()
+                    .text_color(hub.anchor())
+                    .child(t("hof.video_link"))
+                    .child(Icon::new(IconName::ExternalLink).size(px(11.)));
+                pressable(link, move |_, _, cx| open_url(&*url, cx), cx).into_any_element()
+            }
             None => "—".into_any_element(),
         },
     ];
-    h_flex()
-        .border_t_1()
-        .border_color(hub.row_line())
+    table_row(ix, cx)
         .children(
             values
                 .into_iter()
                 .zip(COLUMNS)
-                .map(|(value, (_, width))| cell(width).truncate().child(value)),
+                .map(|(value, (_, width))| cell(width).child(value)),
         )
         .into_any_element()
 }
@@ -155,48 +167,36 @@ pub fn open(
     );
     let url = website_url(&song.unique_id, course);
     window.open_dialog(cx, move |dialog, _, cx| {
-        let hub = cx.hub_theme();
         let url = url.clone();
-        let header = h_flex()
-            .children(COLUMNS.map(|(key, width)| cell(width).font_weight(FontWeight::BOLD).truncate().child(t(key))));
         let body = if chart.scores.is_empty() {
             div().child(t("hof.no_scores")).into_any_element()
         } else {
-            v_flex()
+            let rows = chart.scores.iter().enumerate();
+            table_card(cx)
                 .id("hof-table")
-                .max_h(px(420.))
-                .overflow_y_scrollbar()
-                .text_size(px(13.))
-                .child(header)
-                .children(
-                    chart
-                        .scores
-                        .iter()
-                        .enumerate()
-                        .map(|(ix, score)| score_row(ix, score, locale, cx)),
+                .child(table_header(cx).children(COLUMNS.map(|(key, width)| cell(width).child(t(key)))))
+                .child(
+                    v_flex()
+                        .max_h(px(400.))
+                        .overflow_y_scrollbar()
+                        .children(rows.map(|(ix, score)| score_row(ix, score, locale, cx))),
                 )
                 .into_any_element()
         };
-        dialog.locale_fonts().title(title.clone()).w(px(800.)).child(
+        hub_dialog(dialog, title.clone(), 1000., cx).child(
             v_flex()
                 .id("hof-dialog")
                 .gap_4()
                 .child(
                     v_flex()
                         .gap_1()
-                        .child(
-                            h_flex()
-                                .id("hof-website")
-                                .self_start()
-                                .gap_1()
-                                .items_center()
-                                .cursor_pointer()
-                                .underline()
-                                .text_color(hub.anchor())
-                                .child(t("hof.website_link"))
-                                .child(Icon::new(IconName::ExternalLink).size(px(12.)))
-                                .on_click(move |_, _, cx| open_external(&url, cx)),
-                        )
+                        .child(external_link(
+                            "hof-website",
+                            t("hof.website_link"),
+                            url.clone(),
+                            true,
+                            cx,
+                        ))
                         .child(
                             h_flex()
                                 .gap_1()

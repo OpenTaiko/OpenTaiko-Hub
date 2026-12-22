@@ -180,8 +180,8 @@ mod tests {
     }
 
     // file names and versions
-    const NOT_KEYS: [&str; 13] = [
-        "bak", "db3", "html", "jpg", "json", "lock", "ogg", "png", "sock", "tja", "wav", "webp", "zip",
+    const NOT_KEYS: [&str; 14] = [
+        "bak", "db3", "def", "html", "jpg", "json", "lock", "ogg", "png", "sock", "tja", "wav", "webp", "zip",
     ];
 
     fn may_be_key(literal: &str) -> bool {

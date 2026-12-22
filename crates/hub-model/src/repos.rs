@@ -8,13 +8,6 @@ pub struct Repo {
     pub branch: &'static str,
 }
 
-impl Repo {
-    /// "owner/name".
-    pub fn slug(&self) -> String {
-        format!("{}/{}", self.owner, self.name)
-    }
-}
-
 pub const GAME_REPO: Repo = Repo {
     owner: "0AuBSQ",
     name: "OpenTaiko",
@@ -77,7 +70,7 @@ pub fn source_zip_url(repo: &Repo, sha: &str) -> String {
     format!("https://codeload.github.com/{}/{}/zip/{}", repo.owner, repo.name, sha)
 }
 
-/// Percent-encodes like JavaScript's encodeURIComponent.
+/// Percent-encodes one path or query part (encodeURIComponent).
 pub fn encode_uri_component(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
@@ -95,7 +88,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_the_addresses_the_hub_used_before() {
+    fn builds_the_addresses() {
         assert_eq!(
             raw_url(&SOUNDTRACK_REPO, "soundtrack_info.json"),
             "https://raw.githubusercontent.com/OpenTaiko/OpenTaiko-Soundtrack/main/soundtrack_info.json"
@@ -118,21 +111,6 @@ mod tests {
             "https://raw.githubusercontent.com/OpenTaiko/OpenTaiko-Soundtrack/main"
         );
         assert_eq!(page_url(&HUB_REPO, ""), "https://github.com/OpenTaiko/OpenTaiko-Hub");
-    }
-
-    #[test]
-    fn allow_list_holds_the_four_repositories() {
-        let mut slugs: Vec<String> = REPOSITORIES.iter().map(|r| r.slug().to_lowercase()).collect();
-        slugs.sort();
-        assert_eq!(
-            slugs,
-            [
-                "0aubsq/opentaiko",
-                "opentaiko/opentaiko-hub",
-                "opentaiko/opentaiko-skins",
-                "opentaiko/opentaiko-soundtrack"
-            ]
-        );
     }
 
     #[test]

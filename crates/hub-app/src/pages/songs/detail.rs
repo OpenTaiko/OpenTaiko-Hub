@@ -4,7 +4,7 @@ use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
     assets::IconName,
-    component::{Disableable as _, Icon, h_flex, scroll::ScrollableElement as _, tooltip::Tooltip, v_flex},
+    component::{Disableable as _, Icon, h_flex, scroll::ScrollableElement as _, v_flex},
     div, img,
     prelude::*,
     px,
@@ -12,7 +12,7 @@ use gpui_kit::{
 use hub_model::{
     format::format_size,
     levels::format_level,
-    library::{ALL_COURSES, EntryStatus, LibraryEntry, vault_slots},
+    library::{EntryStatus, LibraryEntry, vault_slots},
     sanitize::safe_url,
     types::{ArtistLinks, Course},
 };
@@ -22,35 +22,27 @@ use super::{
     rows::{course_key, ld, mark_color, mini_bar},
 };
 use crate::{
-    components::{ButtonKind, card, h3, hub_button},
+    browser::open_url,
+    components::{ButtonKind, card, h3, hub_button, icon_button, pressable, tip},
     i18n::{t, t_args},
-    pages::links::open_external,
     theme::{HubThemeExt as _, Palette, rgb},
 };
 
 /// Width of the side panel (20rem).
 pub const PANEL_W: f32 = 320.;
 
-/// The artist links in display order; brand names stay untranslated.
-const LINKS: [(&str, &str); 6] = [
-    ("youtube", "YouTube"),
-    ("soundcloud", "SoundCloud"),
-    ("spotify", "Spotify"),
-    ("bandcamp", "Bandcamp"),
-    ("bilibili", "Bilibili"),
-    ("other", ""),
-];
+/// An artist link: element name, label (None: the website) and address.
+type Link = (&'static str, Option<&'static str>, fn(&ArtistLinks) -> &Option<String>);
 
-fn link_of<'a>(artist: &'a ArtistLinks, key: &str) -> Option<&'a str> {
-    match key {
-        "youtube" => artist.youtube.as_deref(),
-        "soundcloud" => artist.soundcloud.as_deref(),
-        "spotify" => artist.spotify.as_deref(),
-        "bandcamp" => artist.bandcamp.as_deref(),
-        "bilibili" => artist.bilibili.as_deref(),
-        _ => artist.other.as_deref(),
-    }
-}
+// brand names stay untranslated
+const LINKS: [Link; 6] = [
+    ("youtube", Some("YouTube"), |a| &a.youtube),
+    ("soundcloud", Some("SoundCloud"), |a| &a.soundcloud),
+    ("spotify", Some("Spotify"), |a| &a.spotify),
+    ("bandcamp", Some("Bandcamp"), |a| &a.bandcamp),
+    ("bilibili", Some("Bilibili"), |a| &a.bilibili),
+    ("other", None, |a| &a.other),
+];
 
 /// Each course with the name it is shown under (a vault chart as the game shows it).
 pub fn shown_courses(entry: &LibraryEntry) -> Vec<(Course, Course)> {
@@ -62,7 +54,7 @@ pub fn shown_courses(entry: &LibraryEntry) -> Vec<(Course, Course)> {
             .chain(exex.map(|c| (c.course, Course::Edit)))
             .collect();
     }
-    ALL_COURSES
+    Course::ALL
         .into_iter()
         .filter(|c| entry.levels.contains_key(c))
         .map(|c| (c, c))
@@ -71,20 +63,23 @@ pub fn shown_courses(entry: &LibraryEntry) -> Vec<(Course, Course)> {
 
 impl SongsPage {
     pub(super) fn render_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.selected_folder_node().is_some() {
-            return self.render_folder_detail(window, cx);
+        if let Some(node) = self.selected_folder_node() {
+            return self.render_folder_detail(node, window, cx);
         }
-        let panel = card(cx)
+        let content = match self.selected_entry().cloned() {
+            Some(entry) => self.render_song(&entry, cx),
+            None => self.render_intro(cx),
+        };
+        card(cx)
             .id("songs-detail")
             .flex_none()
+            .flex()
+            .flex_col()
             .w(px(PANEL_W))
             .max_h_full()
-            .p(px(14.))
-            .overflow_y_scrollbar();
-        let Some(entry) = self.selected_entry().cloned() else {
-            return panel.child(self.render_intro(cx)).into_any_element();
-        };
-        panel.child(self.render_song(&entry, cx)).into_any_element()
+            .overflow_hidden()
+            .child(v_flex().min_h_0().p(px(14.)).overflow_y_scrollbar().child(content))
+            .into_any_element()
     }
 
     /// Nothing selected: what the dots mean.
@@ -140,7 +135,7 @@ impl SongsPage {
             && self.song_jacket.is_none()
             && let Some(url) = remote_jacket.clone()
         {
-            self.request_art(url, cx);
+            self.fetch_art(url, false, cx);
         }
         let jacket = if is_dan || is_tower {
             None
@@ -171,7 +166,7 @@ impl SongsPage {
                         Some(image) => this.child(img(image).size_full().object_fit(ObjectFit::Cover)),
                         None => this.child(Icon::new(IconName::Music).size(px(22.))),
                     })
-                    // own charts only: #PREIMAGE rewrites the .tja, which would strand a
+                    // own charts only: PREIMAGE rewrites the .tja, which would strand a
                     // soundtrack chart on Update
                     .when(custom, |this| {
                         this.child(
@@ -191,8 +186,10 @@ impl SongsPage {
                                 .invisible()
                                 .group_hover("jacket", |s| s.visible())
                                 .child(Icon::new(IconName::Camera).size(px(12.)))
-                                .tooltip(|window, cx| Tooltip::new(t("songs.detail.set_jacket")).build(window, cx))
-                                .on_click(cx.listener(move |this, _, _, cx| this.pick_song_preimage(rel.clone(), cx))),
+                                .tooltip(tip(t("songs.detail.set_jacket")))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.pick_song_preimage(rel.clone(), window, cx)
+                                })),
                         )
                     }),
             );
@@ -232,7 +229,11 @@ impl SongsPage {
             .and_then(|c| self.progress.get(&c.unique_id).copied());
         let mut actions = h_flex().gap(px(6.)).flex_wrap().items_center();
         if let Some(percent) = progress {
-            actions = actions.child(div().flex_1().child(mini_bar(percent, 8., cx)));
+            actions = actions.child(
+                div()
+                    .flex_1()
+                    .child(mini_bar(percent, 8., hub.shade(Palette::Primary, 500), cx)),
+            );
         } else if let (Some(catalog), EntryStatus::Available | EntryStatus::Outdated) =
             (entry.catalog.clone(), entry.status)
         {
@@ -259,20 +260,28 @@ impl SongsPage {
         if entry.installed {
             let rel = entry.rel_path.clone();
             actions = actions.child(
-                hub_button("songs-detail-folder", ButtonKind::Blue, cx)
-                    .icon(IconName::FolderOpen)
-                    .label(t("songs.detail.open_song_folder"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_genre_folder(&rel, cx))),
+                icon_button(
+                    "songs-detail-folder",
+                    ButtonKind::Blue,
+                    IconName::FolderOpen,
+                    "songs.detail.open_song_folder",
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.open_genre_folder(&rel, cx))),
             );
         }
         if entry.status == EntryStatus::Custom {
             let key = entry.key.clone();
             actions = actions.child(
-                hub_button("songs-detail-delete", ButtonKind::Red, cx)
-                    .icon(IconName::Trash)
-                    .label(t("songs.folder.delete"))
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |this, _, window, cx| this.delete_song(&key, window, cx))),
+                icon_button(
+                    "songs-detail-delete",
+                    ButtonKind::Red,
+                    IconName::Trash,
+                    "songs.folder.delete",
+                    cx,
+                )
+                .disabled(disabled)
+                .on_click(cx.listener(move |this, _, window, cx| this.delete_song(&key, window, cx))),
             );
         }
 
@@ -319,23 +328,20 @@ impl SongsPage {
                     )
                     .child(div().flex_1().min_w_0().truncate().opacity(0.7).child(maker))
                     .when_some(rank.zip(entry.catalog.clone()), |this, (rank, catalog)| {
-                        this.child(
-                            h_flex()
-                                .id(("songs-detail-crown", ix))
-                                .flex_none()
-                                .gap_1()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_color(crown)
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::BOLD)
-                                .child(Icon::new(IconName::Crown).size(px(12.)))
-                                .child(rank.to_string())
-                                .tooltip(|window, cx| Tooltip::new(t("hof.crown")).build(window, cx))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_hof(catalog.clone(), course, window, cx)
-                                })),
-                        )
+                        let crown = h_flex()
+                            .id(("songs-detail-crown", ix))
+                            .flex_none()
+                            .gap_1()
+                            .items_center()
+                            .text_color(crown)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(Icon::new(IconName::Crown).size(px(12.)))
+                            .child(rank.to_string())
+                            .tooltip(tip(t("hof.crown")));
+                        let open =
+                            cx.listener(move |this, _, window, cx| this.open_hof(catalog.clone(), course, window, cx));
+                        this.child(pressable(crown, open, cx).test_support())
                     })
                     .into_any_element()
             })
@@ -350,25 +356,17 @@ impl SongsPage {
                     .iter()
                     .enumerate()
                     .map(|(ix, artist)| {
-                        let links = LINKS.iter().filter_map(|(key, label)| {
-                            let url = safe_url(link_of(artist, key))?;
-                            let label: SharedString = if label.is_empty() {
-                                t("songs.detail.website")
-                            } else {
-                                (*label).into()
-                            };
-                            Some(
-                                h_flex()
-                                    .id(SharedString::from(format!("songs-artist-{ix}-{key}")))
-                                    .gap(px(3.))
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_color(hub.anchor())
-                                    .text_size(px(12.))
-                                    .child(label)
-                                    .child(Icon::new(IconName::ExternalLink).size(px(11.)))
-                                    .on_click(move |_, _, cx| open_external(&url, cx)),
-                            )
+                        let links = LINKS.iter().filter_map(|(key, label, address)| {
+                            let url = safe_url(address(artist).as_deref())?;
+                            let link = h_flex()
+                                .id(SharedString::from(format!("songs-artist-{ix}-{key}")))
+                                .gap(px(3.))
+                                .items_center()
+                                .text_color(hub.anchor())
+                                .text_size(px(12.))
+                                .child(label.map_or_else(|| t("songs.detail.website"), SharedString::from))
+                                .child(Icon::new(IconName::ExternalLink).size(px(11.)));
+                            Some(pressable(link, move |_, _, cx| open_url(&*url, cx), cx))
                         });
                         h_flex()
                             .gap_2()

@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use hub_model::assets::{
@@ -13,7 +12,10 @@ use hub_model::repos::{raw_url, SKINS_REPO};
 use hub_model::validate::valid_asset_catalog_slice;
 use hub_model::versions::{skin_fit, SkinFit};
 
+use super::install::{install_zip, DownloadPercentFn, InstallEvent, InstallEventFn, InstallStage, Package};
+use super::{percent_of, MEGABYTE};
 use crate::download::{self, ProgressFn};
+use crate::library::blocking;
 use crate::{BuildChannel, Error, Guard, Instance, Jobs, Result};
 
 pub use super::PercentFn;
@@ -25,58 +27,22 @@ const UNKNOWN_GAME_VERSION: &str = "0.0.0.0";
 // ---------------------------------------------------------------------------------------
 
 /// Where the asset catalog is published.
-pub fn catalog_url() -> String {
+fn catalog_url() -> String {
     raw_url(&SKINS_REPO, ASSETS_INFO_FILE)
 }
 
-/// The catalog, or the reason it could not be loaded.
-#[derive(Debug, Clone, Default)]
-pub struct CatalogLoad {
-    /// Empty when loading failed.
-    pub catalog: AssetCatalog,
-    /// Entries dropped for missing or mistyped fields.
-    pub ignored: usize,
-    pub error: Option<Error>,
-}
-
-impl CatalogLoad {
-    /// True when the table must say so: an empty catalog reads as "all up to date".
-    pub fn failed(&self) -> bool {
-        self.error.is_some()
+/// Reads the catalog file; an entry the Hub cannot use is dropped and logged.
+fn parse_catalog(bytes: &[u8]) -> Result<AssetCatalog> {
+    let (catalog, ignored) = valid_asset_catalog_slice(bytes)?;
+    if ignored > 0 {
+        log::warn!("Ignored {ignored} malformed entries of the asset catalog");
     }
-}
-
-/// Reads the catalog file; an entry the Hub cannot use is dropped.
-pub fn parse_catalog(bytes: &[u8]) -> Result<(AssetCatalog, usize)> {
-    valid_asset_catalog_slice(bytes).map_err(|e| Error::Message(e.to_string()))
+    Ok(catalog)
 }
 
 /// Fetches the catalog (cached, with the copy kept offline). `cache_dir` is `HubPaths::cache_dir`.
-pub async fn load_catalog(cache_dir: &Path) -> CatalogLoad {
-    let loaded = match download::fetch_cached(cache_dir, &catalog_url(), false).await {
-        Ok(bytes) => parse_catalog(&bytes),
-        Err(error) => Err(error),
-    };
-    match loaded {
-        Ok((catalog, ignored)) => {
-            if ignored > 0 {
-                log::warn!("Ignored {ignored} malformed entries of the asset catalog");
-            }
-            CatalogLoad {
-                catalog,
-                ignored,
-                error: None,
-            }
-        }
-        Err(error) => {
-            log::error!("Failed to fetch the asset catalog: {error}");
-            CatalogLoad {
-                catalog: AssetCatalog::default(),
-                ignored: 0,
-                error: Some(error),
-            }
-        }
-    }
+pub async fn load_catalog(cache_dir: &Path) -> Result<AssetCatalog> {
+    parse_catalog(&download::fetch_cached(cache_dir, &catalog_url(), false).await?)
 }
 
 // installed versions
@@ -99,7 +65,7 @@ impl LocalAssets {
         }
     }
 
-    pub fn of_mut(&mut self, asset_type: AssetType) -> &mut HashMap<String, LocalAsset> {
+    fn of_mut(&mut self, asset_type: AssetType) -> &mut HashMap<String, LocalAsset> {
         match asset_type {
             AssetType::Skins => &mut self.skins,
             AssetType::Characters => &mut self.characters,
@@ -133,7 +99,7 @@ fn marker_file(asset_type: AssetType) -> &'static str {
 }
 
 /// Folder of a type inside an instance.
-pub fn base_path(instance_dir: &Path, asset_type: AssetType) -> PathBuf {
+fn base_path(instance_dir: &Path, asset_type: AssetType) -> PathBuf {
     asset_type
         .base_dir()
         .split('/')
@@ -141,21 +107,10 @@ pub fn base_path(instance_dir: &Path, asset_type: AssetType) -> PathBuf {
 }
 
 /// Installed assets of one type. A folder that cannot be read is logged and reads as empty.
-pub async fn scan_type(guard: &Guard, instance_dir: &Path, asset_type: AssetType) -> HashMap<String, LocalAsset> {
+async fn scan_type(guard: &Guard, instance_dir: &Path, asset_type: AssetType) -> HashMap<String, LocalAsset> {
     let base = base_path(instance_dir, asset_type);
     match crate::assetscan::scan_asset_versions(guard, &base, marker_file(asset_type)).await {
-        Ok(found) => found
-            .into_iter()
-            .map(|f| {
-                (
-                    f.rel_path.clone(),
-                    LocalAsset {
-                        folder_name: f.rel_path,
-                        version: f.version,
-                    },
-                )
-            })
-            .collect(),
+        Ok(found) => found.into_iter().map(|a| (a.folder_name.clone(), a)).collect(),
         Err(error) => {
             log::error!("Error scanning {}: {error}", asset_type.catalog_key());
             HashMap::new()
@@ -347,28 +302,15 @@ impl std::fmt::Display for InstallFailure {
     }
 }
 
-/// Download progress of `size_mb` megabytes as a percent; the size comes from the catalog
+/// Download progress in percent of `size_mb` megabytes; the size comes from the catalog
 /// because the release server does not always send it.
 fn byte_percent(on_progress: PercentFn, size_mb: f64) -> ProgressFn {
-    let received = Arc::new(AtomicI64::new(0));
-    let expected = size_mb * 1024.0 * 1024.0;
-    Arc::new(move |payload| {
-        // negative when a retry discards a partial transfer
-        let sum = received.fetch_add(payload.progress, Ordering::SeqCst) + payload.progress;
-        on_progress(percent_of(sum, expected));
-    })
-}
-
-fn percent_of(done: i64, expected: f64) -> f64 {
-    if expected <= 0.0 {
-        return 0.0;
-    }
-    (100.0 * done as f64 / expected).clamp(0.0, 100.0)
+    Arc::new(move |p| on_progress(percent_of(p.received as f64, size_mb * MEGABYTE)))
 }
 
 /// Removes an asset's folder before a newer version is installed. False when it was not there.
 /// Refuses a name that reaches the type's own folder or leaves it.
-pub async fn remove_asset_folder(
+async fn remove_asset_folder(
     guard: &Guard,
     jobs: &Jobs,
     instance_dir: &Path,
@@ -391,15 +333,14 @@ pub async fn remove_asset_folder(
     }
     // cut off by a closing window, the instance would lose half a skin
     let _moving = jobs.in_flight();
-    let path = target.clone();
-    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&path))
-        .await
-        .map_err(|e| format!("Task failed: {e}"))?
-        .map_err(|e| format!("Could not remove {}: {e}", target.display()))?;
+    blocking(move || {
+        std::fs::remove_dir_all(&target).map_err(|e| format!("Could not remove {}: {e}", target.display()))
+    })
+    .await?;
     Ok(true)
 }
 
-/// The skin package: downloaded, extracted and merged into `dest` through a folder of the Hub's.
+/// Downloads the skin package and merges it into `dest`.
 async fn install_skin_package(
     guard: &Guard,
     jobs: &Jobs,
@@ -408,39 +349,17 @@ async fn install_skin_package(
     dest: &Path,
     on_progress: &PercentFn,
 ) -> Result<()> {
-    let tmp = guard
-        .paths()
-        .require_root()?
-        .join("tmp")
-        .join(uuid::Uuid::new_v4().to_string());
-    tokio::fs::create_dir_all(&tmp)
-        .await
-        .map_err(|e| format!("Could not create {}: {e}", tmp.display()))?;
-    let result = async {
-        let zip = tmp.join("package.zip");
-        download::download_file(
-            guard,
-            jobs,
-            job,
-            &info.skin_zip_url(),
-            &zip,
-            None,
-            byte_percent(on_progress.clone(), info.size),
-        )
-        .await?;
+    let expected = info.size * MEGABYTE;
+    let percent: DownloadPercentFn = Arc::new(move |p| Some(percent_of(p.received as f64, expected)));
+    let on_progress = on_progress.clone();
+    let events: InstallEventFn = Arc::new(move |event| match event {
+        InstallEvent::Progress(Some(percent)) => on_progress(percent),
         // extraction starts over from 0
-        on_progress(0.0);
-        let extract = on_progress.clone();
-        crate::game::unzip_and_get_first_folder(guard, jobs, job, &zip, move |percent| extract(percent)).await?;
-        tokio::fs::remove_file(&zip)
-            .await
-            .map_err(|e| format!("Could not remove {}: {e}", zip.display()))?;
-        // the package holds its files at its root: the whole folder is the skin
-        crate::fsops::merge_move_dir(guard, jobs, &tmp, dest).await
-    }
-    .await;
-    let _ = tokio::fs::remove_dir_all(&tmp).await;
-    result
+        InstallEvent::Stage(InstallStage::Extract) => on_progress(0.0),
+        _ => {}
+    });
+    let url = info.skin_zip_url();
+    install_zip(guard, jobs, job, &url, dest, Package::Skin, percent, &events).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -477,7 +396,6 @@ async fn install_inner(
             job,
             &base_path(&instance, asset_type),
             info.character_install_entries(),
-            None,
             byte_percent(on_progress.clone(), info.size),
         )
         .await?;
@@ -555,7 +473,7 @@ pub enum BulkEvent {
     /// An asset arrived: record it.
     Installed(LocalAsset),
     /// An asset failed; the run goes on with the next one.
-    Failed { folder: String, error: Error },
+    Failed { folder: String },
     /// `finished` of `total` assets are over (installed or failed): bar at 100 * finished / total.
     Count { finished: usize, total: usize },
 }
@@ -596,10 +514,7 @@ pub async fn bulk_download(
     asset_type: AssetType,
     todo: &[AssetInfo],
     on_event: BulkFn,
-) -> Result<BulkSummary> {
-    if asset_type == AssetType::Skins {
-        return Err(Error::Message("Skins are not downloaded in bulk".into()));
-    }
+) -> BulkSummary {
     let token = jobs.token(Some(job));
     let total = todo.len();
     let mut summary = BulkSummary {
@@ -629,11 +544,10 @@ pub async fn bulk_download(
                 summary.cancelled = true;
                 break;
             }
-            Err(failure) => {
+            Err(_) => {
                 summary.failed += 1;
                 on_event(BulkEvent::Failed {
                     folder: info.folder.clone(),
-                    error: failure.error,
                 });
             }
         }
@@ -642,14 +556,13 @@ pub async fn bulk_download(
             total,
         });
     }
-    Ok(summary)
+    summary
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::guard::test_guard;
-    use crate::jobs::ClosePrompt;
     use serde_json::json;
     use std::sync::Mutex;
 
@@ -657,11 +570,9 @@ mod tests {
         AssetInfo {
             name: folder.into(),
             folder: folder.into(),
-            folder_path: None,
             version: version.into(),
             resolution: None,
             creator: None,
-            preview_image: None,
             size: 2.0,
             files_path: vec![
                 format!("Characters\\{folder}\\a.png"),
@@ -688,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_catalog_and_counts_dropped_entries() {
+    fn reads_the_catalog_and_drops_broken_entries() {
         let catalog = json!({
             "Skins": [
                 { "skinName": "S", "skinFolder": "S", "skinVersion": "0.7.0.0", "skinSize": 3, "skinFilesPath": [] },
@@ -698,15 +609,10 @@ mod tests {
                 { "charaName": "C", "charaFolder": "C", "charaVersion": "1", "charaSize": 1, "charaFilesPath": ["Characters\\C\\a.png"] }
             ]
         });
-        let (parsed, ignored) = parse_catalog(catalog.to_string().as_bytes()).unwrap();
+        let parsed = parse_catalog(catalog.to_string().as_bytes()).unwrap();
         assert_eq!(
-            (
-                parsed.skins.len(),
-                parsed.characters.len(),
-                parsed.puchicharas.len(),
-                ignored
-            ),
-            (1, 1, 0, 1)
+            (parsed.skins.len(), parsed.characters.len(), parsed.puchicharas.len()),
+            (1, 1, 0)
         );
         assert!(parse_catalog(b"[]").is_err());
         assert!(parse_catalog(b"<html>").is_err());
@@ -714,16 +620,6 @@ mod tests {
             catalog_url(),
             "https://raw.githubusercontent.com/OpenTaiko/OpenTaiko-Skins/main/assets_info.json"
         );
-    }
-
-    #[test]
-    fn failed_load_is_flagged() {
-        assert!(!CatalogLoad::default().failed());
-        assert!(CatalogLoad {
-            error: Some(Error::Message("x".into())),
-            ..Default::default()
-        }
-        .failed());
     }
 
     #[test]
@@ -877,18 +773,15 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
         let report = byte_percent(Arc::new(move |p| sink.lock().unwrap().push(p)), 1.0);
-        let payload = |progress| download::ProgressPayload {
-            progress,
-            progress_total: 0,
-            total: 0,
-            transfer_speed: 0,
-        };
-        report(payload(524_288));
-        report(payload(524_288));
-        report(payload(-524_288));
-        report(payload(2_000_000));
+        for received in [524_288, 1_048_576, 524_288, 2_000_000] {
+            report(download::ProgressPayload {
+                received,
+                total: 0,
+                per_second: 0,
+            });
+        }
         assert_eq!(*seen.lock().unwrap(), [50.0, 100.0, 50.0, 100.0]);
-        assert_eq!(percent_of(5, 0.0), 0.0);
+        assert_eq!(percent_of(5.0, 0.0), 0.0);
     }
 
     #[test]
@@ -1110,38 +1003,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bulk_download_is_for_characters_and_puchicharas() {
-        let (guard, tmp) = test_guard();
-        let dir = instance(&tmp);
-        let jobs = Jobs::default();
-        let on_event: BulkFn = Arc::new(|_| {});
-        assert!(
-            bulk_download(&guard, &jobs, "job", &dir, AssetType::Skins, &[], on_event)
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
     async fn a_cancelled_bulk_run_installs_nothing() {
         let (guard, tmp) = test_guard();
         let dir = instance(&tmp);
         let jobs = Jobs::default();
-        let prompt = ClosePrompt {
-            title: "t".into(),
-            message: "m".into(),
-            close: "c".into(),
-            keep: "k".into(),
-        };
-        jobs.begin("bulk", prompt);
+        jobs.begin("bulk");
         jobs.cancel("bulk");
         let events = Arc::new(Mutex::new(0));
         let counted = events.clone();
         let on_event: BulkFn = Arc::new(move |_| *counted.lock().unwrap() += 1);
         let todo = [info("A", "1"), info("B", "1")];
-        let summary = bulk_download(&guard, &jobs, "bulk", &dir, AssetType::Characters, &todo, on_event)
-            .await
-            .unwrap();
+        let summary = bulk_download(&guard, &jobs, "bulk", &dir, AssetType::Characters, &todo, on_event).await;
         assert_eq!(
             summary,
             BulkSummary {
@@ -1177,8 +1049,7 @@ mod tests {
             &[bad, worse],
             on_event,
         )
-        .await
-        .unwrap();
+        .await;
         assert_eq!(
             summary,
             BulkSummary {

@@ -1,23 +1,19 @@
 //! Links tab: socials and websites.
 
 use gpui_kit::{
-    App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    assets::IconName,
-    component::{Icon, h_flex, v_flex},
-    div, img,
-    prelude::*,
-    px,
+    App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    TestSupportExt as _, Window,
+    component::{h_flex, v_flex},
+    div, img, px,
 };
 
 use crate::{
-    components::{card, h1, h2},
+    components::{card, external_link, h1, h2},
     i18n::t,
-    theme::HubThemeExt as _,
 };
 
 /// Picture between the two lists.
-const MASCOT: &str = "images/optkkun.png";
+const MASCOT: &str = "images/optkkun.webp";
 
 // label key, address
 const SOCIALS: [(&str, &str); 8] = [
@@ -37,36 +33,6 @@ const WEBSITES: [(&str, &str); 3] = [
     ("links.wiki", "https://opentaiko.wiki.gg/"),
 ];
 
-/// Opens an https address in the browser off the UI thread; failures toast.
-pub(crate) fn open_external(url: &str, cx: &mut App) {
-    crate::browser::open_url(url, cx);
-}
-
-/// Underlined link text that opens `url` in the browser.
-pub(crate) fn external_link(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    url: &'static str,
-    with_icon: bool,
-    cx: &App,
-) -> impl IntoElement {
-    h_flex()
-        .id(id)
-        .self_start()
-        .items_center()
-        .gap_1()
-        .cursor_pointer()
-        .text_color(cx.hub_theme().anchor())
-        .underline()
-        .child(label.into())
-        .when(with_icon, |this| {
-            this.child(Icon::new(IconName::ExternalLink).size(px(14.)))
-        })
-        .on_click(move |_, _, cx| open_external(url, cx))
-        .test_support()
-}
-
-/// Links tab.
 pub struct LinksPage {}
 
 impl LinksPage {
@@ -84,7 +50,7 @@ fn section(id: &'static str, title_key: &str, entries: &[(&'static str, &'static
             h_flex().mb_2().gap_1().child("◦").child(external_link(
                 SharedString::from(format!("{id}-{index}")),
                 t(key),
-                url,
+                *url,
                 true,
                 cx,
             ))
@@ -113,8 +79,9 @@ impl Render for LinksPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::frame;
     use gpui_kit as gpui;
-    use gpui_kit::{TestAppContext, test::TestWindowExt as _};
+    use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
 
     #[test]
     fn every_address_opens_from_the_hub() {
@@ -127,8 +94,7 @@ mod tests {
     #[gpui::test]
     fn the_page_lists_every_link(cx: &mut TestAppContext) {
         let (handle, _) = crate::test_support::open_window(cx, |window, cx| cx.new(|cx| LinksPage::new(window, cx)));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.find("page-links").visible());
             for index in 0..SOCIALS.len() {
                 assert!(window.find(format!("link-social-{index}")).visible());
@@ -136,7 +102,6 @@ mod tests {
             for index in 0..WEBSITES.len() {
                 assert!(window.find(format!("link-website-{index}")).visible());
             }
-        })
-        .unwrap();
+        });
     }
 }

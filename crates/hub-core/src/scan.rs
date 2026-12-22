@@ -1,31 +1,30 @@
-// Song library scanner: walks the whole tree, hashes .tja files, extracts titles and
-// genre metadata, and streams progress batches to the app.
+// song library scanner: hashes, titles, levels and genre metadata
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use std::collections::BTreeMap;
+use std::fs::{DirEntry, Metadata};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::guard::Guard;
-use crate::Result;
-
-/// Where a scan reports its progress.
-pub type ScanEventFn = Arc<dyn Fn(ScanEvent) + Send + Sync>;
+use crate::library::blocking;
+use crate::{Error, Result};
 
 pub use hub_model::types::{ScanResult, ScannedDifficulty, ScannedGenre, ScannedSong, TowerSide};
 
-#[derive(Serialize, Clone)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum ScanEvent {
-    #[serde(rename_all = "camelCase")]
-    Progress {
-        scanned_dirs: usize,
-        songs_found: usize,
-        batch: Vec<ScannedSong>,
-    },
+/// A scan report, for live display.
+#[derive(Clone, Debug)]
+pub struct ScanProgress {
+    pub songs_found: usize,
+    /// Songs since the last report; empty unless the scan streams them.
+    pub batch: Vec<ScannedSong>,
 }
+
+/// Where a scan reports its progress.
+pub type ScanProgressFn = Arc<dyn Fn(ScanProgress) + Send + Sync>;
 
 /// UTF-8 (with optional BOM) first, Shift_JIS fallback — same heuristic the game uses
 /// for most text files.
@@ -119,26 +118,25 @@ fn parse_difficulties(bytes: &[u8]) -> Vec<ScannedDifficulty> {
     result
 }
 
-pub(crate) fn extract_title(content: &str, prefix: &str) -> Option<String> {
-    for line in content.lines().take(200) {
-        let line = line.trim_start_matches('\u{feff}').trim();
-        if let Some(rest) = line.strip_prefix(prefix) {
-            let title = rest.trim();
-            if !title.is_empty() {
-                return Some(title.to_string());
-            }
-        }
-    }
-    None
+/// Value of the first `prefix` line that has one ("TITLE:", "#TITLE:").
+pub(crate) fn directive(text: &str, prefix: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| line.trim_start_matches('\u{feff}').trim().strip_prefix(prefix))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(String::from)
 }
 
-/// Git blob SHA-1 ("blob <len>\0" + content) so local files can be compared against
-/// the GitHub trees API of the soundtrack repository.
-pub(crate) fn git_blob_sha1(bytes: &[u8]) -> String {
+/// Start of git's hash of a file of `len` bytes ("blob <len>\\0", then the content).
+pub(crate) fn git_hasher(len: u64) -> Sha1 {
     let mut hasher = Sha1::new();
-    hasher.update(format!("blob {}\0", bytes.len()).as_bytes());
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    hasher.update(format!("blob {len}\0").as_bytes());
+    hasher
+}
+
+/// Git blob SHA-1, as in the GitHub trees API.
+pub(crate) fn git_blob_sha1(bytes: &[u8]) -> String {
+    hex::encode(git_hasher(bytes.len() as u64).chain_update(bytes).finalize())
 }
 
 pub(crate) fn parse_unique_id(bytes: &[u8]) -> Option<String> {
@@ -158,14 +156,27 @@ struct Stamp {
     modified: u64,
 }
 
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
-    Some(Stamp {
-        name: path.file_name()?.to_string_lossy().into_owned(),
-        len: meta.len(),
-        modified: u64::try_from(modified).ok()?,
-    })
+impl Stamp {
+    fn new(name: &str, meta: &Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        Some(Stamp {
+            name: name.to_string(),
+            len: meta.len(),
+            modified: u64::try_from(modified).ok()?,
+        })
+    }
+
+    /// From the folder listing, which holds size and date on Windows; `name` as it is opened.
+    fn of(entry: &DirEntry, name: &str) -> Option<Self> {
+        let listed = entry.file_type().is_ok_and(|t| t.is_file());
+        // a link's own size and date say nothing of its file
+        let meta = if listed {
+            entry.metadata()
+        } else {
+            std::fs::metadata(entry.path())
+        };
+        Self::new(name, &meta.ok()?)
+    }
 }
 
 const CACHE_VERSION: u32 = 1;
@@ -183,11 +194,10 @@ struct CachedGenre {
 }
 
 /// Per-folder results of the last scan; only changed folders are read again.
-// keyed by hub version: a parser fix reaches unchanged songs
-/// Sorted maps, so the same content is written the same way and an unchanged cache is
-/// not written again.
+// tied to the hub version: a parser fix reaches unchanged songs
+// sorted maps: an unchanged cache is written the same way
 #[derive(Serialize, Deserialize)]
-pub struct ScanCache {
+struct ScanCache {
     version: u32,
     #[serde(default)]
     hub: String,
@@ -233,11 +243,8 @@ impl ScanCache {
 /// A scan cache unused this long, of a library not found, is removed.
 const CACHE_UNUSED: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// Removes the scan caches of libraries that no longer exist (an old location after the
-/// library moved, a deleted instance), once unused for CACHE_UNUSED, and temporary files a
-/// crash left. A library not found at one start may be on a drive not plugged in or not
-/// reconnected yet: removing its cache at once cost a full rescan when it came back. A
-/// cache of another Hub version is replaced by the next scan of its library, not removed.
+/// Removes the scan caches of libraries not found, once unused for CACHE_UNUSED (the drive may
+/// be unplugged), and temporary files a crash left.
 pub fn prune_cache(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -262,141 +269,200 @@ pub fn prune_cache(dir: &Path) {
     }
 }
 
-// The emit sink is a closure so the walker can be exercised in unit tests.
-struct WalkCtx<'a> {
+/// A song or genre folder of the library.
+struct Folder {
+    dir: PathBuf,
+    rel_path: String,
+    stamps: Vec<Stamp>,
+    /// sorted; empty for a genre folder
+    charts: Vec<PathBuf>,
+    has_box_def: bool,
+    has_preimage: bool,
+}
+
+/// What a folder holds.
+enum Found {
+    Song(ScannedSong),
+    Genre(ScannedGenre),
+}
+
+impl Folder {
+    fn read(&self) -> Found {
+        if self.charts.is_empty() {
+            Found::Genre(read_genre(
+                &self.dir,
+                &self.rel_path,
+                self.has_box_def,
+                self.has_preimage,
+            ))
+        } else {
+            Found::Song(read_song(&self.dir, &self.rel_path, &self.charts))
+        }
+    }
+
+    /// The last scan's result while the files are unchanged.
+    fn cached(&self, cache: &ScanCache) -> Option<Found> {
+        if self.charts.is_empty() {
+            let cached = cache.genres.get(&self.rel_path)?;
+            (cached.stamps == self.stamps).then(|| Found::Genre(cached.genre.clone()))
+        } else {
+            let cached = cache.songs.get(&self.rel_path)?;
+            (cached.stamps == self.stamps).then(|| Found::Song(cached.song.clone()))
+        }
+    }
+}
+
+struct Scan<'a> {
     base: &'a Path,
-    songs: Vec<ScannedSong>,
-    genres: Vec<ScannedGenre>,
-    scanned_dirs: usize,
+    previous: &'a ScanCache,
+    /// in walk order
+    folders: Vec<Folder>,
+    /// per folder; None until read
+    found: Vec<Option<Found>>,
+    /// folders already counted in a report
+    reported: usize,
+    songs_found: usize,
     /// Whether progress events carry the songs, or only the counts
     stream_songs: bool,
     pending: Vec<ScannedSong>,
     last_emit: Instant,
-    emit: &'a mut dyn FnMut(ScanEvent),
-    previous: &'a ScanCache,
-    cache: ScanCache,
+    emit: &'a mut dyn FnMut(ScanProgress),
 }
 
-fn maybe_emit(ctx: &mut WalkCtx, force: bool) {
-    // time-based batching; size cap bounds one event
-    let due = ctx.last_emit.elapsed().as_millis() >= 150 || ctx.pending.len() >= 500;
-    if !force && !due {
-        return;
+impl Scan<'_> {
+    /// Reports in walk order: up to the first folder not read yet.
+    fn report(&mut self) {
+        while let Some(Some(found)) = self.found.get(self.reported) {
+            if let Found::Song(song) = found {
+                self.songs_found += 1;
+                if self.stream_songs {
+                    self.pending.push(song.clone());
+                }
+            }
+            self.reported += 1;
+            self.emit(false);
+        }
+        self.emit(false);
     }
-    (ctx.emit)(ScanEvent::Progress {
-        scanned_dirs: ctx.scanned_dirs,
-        songs_found: ctx.songs.len(),
-        batch: std::mem::take(&mut ctx.pending),
-    });
-    ctx.last_emit = Instant::now();
-}
 
-fn walk_dir(dir: &Path, ctx: &mut WalkCtx) {
-    ctx.scanned_dirs += 1;
-    maybe_emit(ctx, false);
+    fn emit(&mut self, force: bool) {
+        // time-based batching; size cap bounds one event
+        let due = self.last_emit.elapsed().as_millis() >= 150 || self.pending.len() >= 500;
+        if !force && !due {
+            return;
+        }
+        (self.emit)(ScanProgress {
+            songs_found: self.songs_found,
+            batch: std::mem::take(&mut self.pending),
+        });
+        self.last_emit = Instant::now();
+    }
 
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
+    /// Lists the folders under `dir`; unchanged ones are taken from the cache.
+    fn walk(&mut self, dir: PathBuf) {
+        self.report();
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
 
-    let mut subdirs: Vec<PathBuf> = Vec::new();
-    let mut chart_files: Vec<PathBuf> = Vec::new();
-    let mut has_box_def = false;
-    let mut has_preimage = false;
-
-    for entry in entries.flatten() {
-        let file_type = match entry.file_type() {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        if file_type.is_dir() {
-            subdirs.push(entry.path());
-        } else if file_type.is_file() {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            if is_chart_file(&name) {
-                chart_files.push(entry.path());
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut charts: Vec<(PathBuf, Option<Stamp>)> = Vec::new();
+        let (mut unique_id, mut box_def, mut preimage) = (None, None, None);
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else { continue };
+            if file_type.is_dir() {
+                subdirs.push(entry.path());
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let name = file_name.to_lowercase();
+            if name == "uniqueid.json" {
+                // the exact name first, where both can exist
+                if unique_id.is_none() || file_name == "uniqueID.json" {
+                    unique_id = Some(entry);
+                }
+            } else if !file_type.is_file() {
+                continue;
+            } else if is_chart_file(&name) {
+                charts.push((entry.path(), Stamp::of(&entry, &file_name)));
             } else if name == "box.def" {
-                has_box_def = true;
+                box_def = Some(entry);
             } else if name == "default.png" {
-                has_preimage = true;
+                preimage = Some(entry);
             }
         }
-    }
 
-    let rel_path = dir
-        .strip_prefix(ctx.base)
-        .map(|r| r.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default();
-
-    // The library root is never a song, whatever it holds: a loose .tja dropped
-    // directly into Songs/ would otherwise end the walk immediately and hide every
-    // song below it.
-    if !chart_files.is_empty() && !rel_path.is_empty() {
-        // A folder holding a chart is one song. Its subfolders (replay data, extra
-        // assets like "Adulation"'s folder) belong to the song, so treat it as a leaf
-        // and do NOT descend into them, otherwise they surface as phantom genres.
-        chart_files.sort();
-        let mut stamps: Vec<Stamp> = chart_files.iter().filter_map(|chart| stamp(chart)).collect();
-        stamps.extend(stamp(&dir.join("uniqueID.json")));
-        let song = match ctx
-            .previous
-            .songs
-            .get(&rel_path)
-            .filter(|cached| cached.stamps == stamps)
-        {
-            Some(cached) => cached.song.clone(),
-            None => read_song(dir, &rel_path, &chart_files),
-        };
-        ctx.cache.songs.insert(
-            rel_path,
-            CachedSong {
-                stamps,
-                song: song.clone(),
-            },
-        );
-        if ctx.stream_songs {
-            ctx.pending.push(song.clone());
+        let rel_path = dir
+            .strip_prefix(self.base)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        // the library root is never a song: a loose .tja in Songs/ would end the walk
+        if !rel_path.is_empty() {
+            // one song: its subfolders (replays, extra assets) belong to it
+            let is_song = !charts.is_empty();
+            charts.sort_by(|a, b| a.0.cmp(&b.0));
+            let (charts, mut stamps): (Vec<_>, Vec<_>) = charts.into_iter().unzip();
+            let (has_box_def, has_preimage) = (box_def.is_some(), preimage.is_some());
+            if is_song {
+                stamps.push(unique_id.and_then(|entry| Stamp::of(&entry, "uniqueID.json")));
+            } else {
+                stamps.push(box_def.and_then(|entry| Stamp::of(&entry, "box.def")));
+                stamps.push(preimage.and_then(|entry| Stamp::of(&entry, "default.png")));
+            }
+            let folder = Folder {
+                dir,
+                rel_path,
+                stamps: stamps.into_iter().flatten().collect(),
+                charts,
+                has_box_def,
+                has_preimage,
+            };
+            self.found.push(folder.cached(self.previous));
+            self.folders.push(folder);
+            self.report();
+            if is_song {
+                return;
+            }
         }
-        ctx.songs.push(song);
-        maybe_emit(ctx, false);
-        return;
+        for sub in subdirs {
+            self.walk(sub);
+        }
     }
 
-    if !rel_path.is_empty() {
-        let stamps: Vec<Stamp> = [(has_box_def, "box.def"), (has_preimage, "default.png")]
-            .into_iter()
-            .filter(|(present, _)| *present)
-            .filter_map(|(_, name)| stamp(&dir.join(name)))
-            .collect();
-        let genre = match ctx
-            .previous
-            .genres
-            .get(&rel_path)
-            .filter(|cached| cached.stamps == stamps)
-        {
-            Some(cached) => cached.genre.clone(),
-            None => read_genre(dir, &rel_path, has_box_def, has_preimage),
-        };
-        ctx.cache.genres.insert(
-            rel_path,
-            CachedGenre {
-                stamps,
-                genre: genre.clone(),
-            },
-        );
-        ctx.genres.push(genre);
-    }
-
-    // Only genre folders descend further; song folders returned above.
-    for sub in subdirs {
-        walk_dir(&sub, ctx);
+    /// Reads the folders the cache did not have.
+    // side by side: an antivirus checks each new file as it is opened
+    fn read_new(&mut self) {
+        let folders = std::mem::take(&mut self.folders);
+        let new: Vec<usize> = (0..folders.len()).filter(|&ix| self.found[ix].is_none()).collect();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8));
+        let (new, to_read, next) = (&new, &folders, &AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(new.len()) {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    while let Some(&ix) = new.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if tx.send((ix, to_read[ix].read())).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for (ix, found) in rx {
+                #[cfg(test)]
+                if matches!(found, Found::Song(_)) {
+                    SONGS_READ.with(|read| read.set(read.get() + 1));
+                }
+                self.found[ix] = Some(found);
+                self.report();
+            }
+        });
+        self.folders = folders;
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    // Song folders read on this thread, for tests to tell a count from a scan
+    // Song folders read by scans of this thread, for tests to tell a count from a scan
     static SONGS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -438,17 +504,13 @@ fn read_json_chart(bytes: &[u8], course: &str) -> (Option<String>, Vec<ScannedDi
 /// Reads a song folder: the hash of each chart, and the title, levels and tower side of
 /// the first.
 fn read_song(dir: &Path, rel_path: &str, chart_files: &[PathBuf]) -> ScannedSong {
-    #[cfg(test)]
-    SONGS_READ.with(|read| read.set(read.get() + 1));
     let mut tja_md5s = Vec::with_capacity(chart_files.len());
     let mut title = None;
     let mut difficulties = Vec::new();
     let mut side = None;
     for (index, chart) in chart_files.iter().enumerate() {
         if let Ok(bytes) = std::fs::read(chart) {
-            let mut hasher = Md5::new();
-            hasher.update(&bytes);
-            tja_md5s.push(hex::encode(hasher.finalize()));
+            tja_md5s.push(hex::encode(Md5::digest(&bytes)));
             if index == 0 {
                 let extension = chart
                     .extension()
@@ -461,7 +523,7 @@ fn read_song(dir: &Path, rel_path: &str, chart_files: &[PathBuf]) -> ScannedSong
                     _ => {
                         let head = &bytes[..bytes.len().min(64 * 1024)];
                         (
-                            extract_title(&decode_text(head), "TITLE:"),
+                            directive(&decode_text(head), "TITLE:"),
                             parse_difficulties(&bytes),
                             parse_side(&bytes),
                         )
@@ -489,7 +551,7 @@ fn read_genre(dir: &Path, rel_path: &str, has_box_def: bool, has_preimage: bool)
     if has_box_def {
         if let Ok(bytes) = std::fs::read(dir.join("box.def")) {
             box_def_sha1 = Some(git_blob_sha1(&bytes));
-            title = extract_title(&decode_text(&bytes), "#TITLE:");
+            title = directive(&decode_text(&bytes), "#TITLE:");
         }
     }
     let preimage_sha1 = if has_preimage {
@@ -514,53 +576,39 @@ fn cache_file(cache_dir: &Path, base: &Path) -> PathBuf {
     cache_dir.join("scan").join(format!("{name}.json"))
 }
 
-/// Scans the library at base_dir; events carry songs only when stream_songs is set and no cache exists.
+/// Scans the library at `base_dir`; reports carry songs when `stream_songs` is set and there
+/// is no cache yet.
 pub async fn scan_songs(
     guard: &Guard,
     base_dir: &Path,
-    stream_songs: Option<bool>,
-    on_event: ScanEventFn,
+    stream_songs: bool,
+    on_progress: ScanProgressFn,
 ) -> Result<ScanResult> {
     let base = guard.checked(base_dir)?;
-    let cache_path = Some(cache_file(&guard.paths().cache_dir, &base));
-    let scanned: std::result::Result<ScanResult, String> = tokio::task::spawn_blocking(move || {
+    let cache_path = cache_file(&guard.paths().cache_dir, &base);
+    blocking(move || {
         if !base.is_dir() {
-            return Ok(ScanResult {
-                base_exists: false,
-                songs: Vec::new(),
-                genres: Vec::new(),
-            });
+            return Ok::<_, Error>(ScanResult::default());
         }
-
-        let (previous, previous_bytes) = cache_path.as_deref().map(ScanCache::load).unwrap_or_default();
-        let stream = stream_songs.unwrap_or(true) && previous.is_empty();
-        let (songs, genres, mut cache) = collect_tree(&base, &previous, stream, &mut |event| on_event(event));
+        let (previous, previous_bytes) = ScanCache::load(&cache_path);
+        let stream = stream_songs && previous.is_empty();
+        let (songs, genres, mut cache) = collect_tree(&base, &previous, stream, &mut |p| on_progress(p));
         cache.root = Some(base.clone());
-        // Best effort: without it the next scan reads everything again, nothing worse.
-        // Written only when something changed: it was rewritten after every scan.
-        if let Some(path) = cache_path {
-            let saved = serde_json::to_vec(&cache).map_err(|e| e.to_string()).and_then(|bytes| {
-                // Unchanged, it is only dated, which keeps it from `prune_cache`
-                if bytes == previous_bytes {
-                    crate::download::touch(&path).map_err(|e| e.to_string())
-                } else {
-                    crate::writes::write_atomic(&path, &bytes)
-                }
-            });
-            if let Err(e) = saved {
-                log::warn!("Could not keep the scan cache: {}", e);
+        // best effort: without it the next scan reads everything again
+        let saved = serde_json::to_vec(&cache).map_err(|e| e.to_string()).and_then(|bytes| {
+            // unchanged: only dated, for `prune_cache`
+            if bytes == previous_bytes {
+                crate::download::touch(&cache_path).map_err(|e| e.to_string())
+            } else {
+                crate::writes::write_atomic(&cache_path, &bytes)
             }
+        });
+        if let Err(e) = saved {
+            log::warn!("Could not keep the scan cache: {}", e);
         }
-
-        Ok(ScanResult {
-            base_exists: true,
-            songs,
-            genres,
-        })
+        Ok(ScanResult { songs, genres })
     })
     .await
-    .map_err(|e| format!("Task failed: {e}"))?;
-    Ok(scanned?)
 }
 
 fn count_songs_in(base: &Path) -> usize {
@@ -572,9 +620,7 @@ fn count_songs_in(base: &Path) -> usize {
 /// Song folders under base_dir, counted without reading them.
 pub async fn count_songs(guard: &Guard, base_dir: &Path) -> Result<usize> {
     let base = guard.checked(base_dir)?;
-    Ok(tokio::task::spawn_blocking(move || count_songs_in(&base))
-        .await
-        .map_err(|e| format!("Task failed: {e}"))?)
+    blocking(move || Ok::<_, Error>(count_songs_in(&base))).await
 }
 
 /// Walks the library under `base`, streaming progress through `emit`, and returns the
@@ -583,23 +629,40 @@ fn collect_tree(
     base: &Path,
     previous: &ScanCache,
     stream_songs: bool,
-    emit: &mut dyn FnMut(ScanEvent),
+    emit: &mut dyn FnMut(ScanProgress),
 ) -> (Vec<ScannedSong>, Vec<ScannedGenre>, ScanCache) {
-    let mut ctx = WalkCtx {
+    let mut scan = Scan {
         base,
-        songs: Vec::new(),
-        genres: Vec::new(),
-        scanned_dirs: 0,
+        previous,
+        folders: Vec::new(),
+        found: Vec::new(),
+        reported: 0,
+        songs_found: 0,
         stream_songs,
         pending: Vec::new(),
         last_emit: Instant::now(),
         emit,
-        previous,
-        cache: ScanCache::default(),
     };
-    walk_dir(base, &mut ctx);
-    maybe_emit(&mut ctx, true);
-    (ctx.songs, ctx.genres, ctx.cache)
+    scan.walk(base.to_path_buf());
+    scan.read_new();
+    scan.emit(true);
+
+    let (mut songs, mut genres, mut cache) = (Vec::new(), Vec::new(), ScanCache::default());
+    for (folder, found) in scan.folders.into_iter().zip(scan.found) {
+        let (rel_path, stamps) = (folder.rel_path, folder.stamps);
+        match found {
+            Some(Found::Song(song)) => {
+                songs.push(song.clone());
+                cache.songs.insert(rel_path, CachedSong { stamps, song });
+            }
+            Some(Found::Genre(genre)) => {
+                genres.push(genre.clone());
+                cache.genres.insert(rel_path, CachedGenre { stamps, genre });
+            }
+            None => {}
+        }
+    }
+    (songs, genres, cache)
 }
 
 #[cfg(test)]
@@ -614,16 +677,16 @@ mod tests {
     }
 
     #[test]
-    fn extracts_tja_and_box_def_titles() {
+    fn reads_titles_of_charts_and_box_defs() {
         assert_eq!(
-            extract_title("// comment\nTITLE:Test Song\nSUBTITLE:--x", "TITLE:"),
+            directive("// comment\nTITLE:Test Song\nSUBTITLE:--x", "TITLE:"),
             Some("Test Song".to_string())
         );
         assert_eq!(
-            extract_title("#TITLE:J-Pop\n#GENRE:01\n", "#TITLE:"),
+            directive("#TITLE:J-Pop\n#GENRE:01\n", "#TITLE:"),
             Some("J-Pop".to_string())
         );
-        assert_eq!(extract_title("no title here", "TITLE:"), None);
+        assert_eq!(directive("no title here\nTITLE: \n", "TITLE:"), None);
     }
 
     #[test]
@@ -736,8 +799,6 @@ mod tests {
         assert!(!genre_paths.iter().any(|p| p.contains("Adulation")));
     }
 
-    // A downloaded Dan course or tower has no .tja: it was taken for a genre folder, and
-    // offered for download again after every scan
     #[test]
     fn dan_courses_and_towers_are_songs_hashed_like_the_catalog() {
         let tmp = tempfile::tempdir().unwrap();
@@ -787,8 +848,7 @@ mod tests {
         );
         assert_eq!(tower_song.side, Some(TowerSide::Ex));
 
-        // Neither is a genre folder. Sorted: folders are listed in the order the file
-        // system keeps them, by name on Windows only
+        // neither is a genre folder
         let mut genre_paths: Vec<&str> = genres.iter().map(|g| g.rel_path.as_str()).collect();
         genre_paths.sort();
         assert_eq!(genre_paths, vec!["S1 Dan-i Dojo", "S2 Taiko Towers"]);
@@ -806,8 +866,6 @@ mod tests {
         );
     }
 
-    // Through the file on disk, as from one start to the next: the stamps must come back
-    // exactly, or every start reads everything again
     #[test]
     fn a_cache_kept_on_disk_is_used_and_a_changed_date_is_noticed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -883,13 +941,52 @@ mod tests {
         write(&tmp.path().join("01 Pop/A/a.tja"), "TITLE:A\n");
         for stream in [true, false] {
             let mut streamed = 0;
-            let (songs, _, _) = collect_tree(tmp.path(), &ScanCache::default(), stream, &mut |event| {
-                let ScanEvent::Progress { batch, .. } = event;
-                streamed += batch.len();
+            let (songs, _, _) = collect_tree(tmp.path(), &ScanCache::default(), stream, &mut |progress| {
+                streamed += progress.batch.len();
             });
             assert_eq!(songs.len(), 1);
             assert_eq!(streamed, if stream { 1 } else { 0 });
         }
+    }
+
+    #[test]
+    fn songs_read_side_by_side_keep_the_walk_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..120 {
+            let song = format!("{:02} Genre/Song {i:03}", i % 7);
+            // sizes differ, so do the reading times
+            let chart = format!("TITLE:{i}\n{}", "0,\n".repeat((i * 37 % 50) * 200));
+            write(&tmp.path().join(&song).join("a.tja"), &chart);
+            write(&tmp.path().join(format!("{:02} Genre/box.def", i % 7)), "#TITLE:G\n");
+        }
+        let (mut streamed, mut counts) = (Vec::new(), Vec::new());
+        let (songs, genres, cache) = collect_tree(tmp.path(), &ScanCache::default(), true, &mut |p| {
+            counts.push(p.songs_found);
+            streamed.extend(p.batch);
+        });
+        assert_eq!((songs.len(), genres.len()), (120, 7));
+        assert_eq!(streamed, songs);
+        assert!(counts.is_sorted());
+        assert_eq!(counts.last(), Some(&120));
+        // the walk alone gives the same order
+        let (again, _, _) = collect_tree(tmp.path(), &cache, false, &mut |_| {});
+        assert_eq!(again, songs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_id_file_is_stamped_by_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Songs");
+        let id = tmp.path().join("id.json");
+        write(&base.join("01/A/a.tja"), "TITLE:A\n");
+        write(&id, r#"{"id":"one"}"#);
+        std::os::unix::fs::symlink(&id, base.join("01/A/uniqueID.json")).unwrap();
+        let (songs, _, cache) = collect_tree(&base, &ScanCache::default(), false, &mut |_| {});
+        assert_eq!(songs[0].unique_id.as_deref(), Some("one"));
+        write(&id, r#"{"id":"another"}"#);
+        let (songs, _, _) = collect_tree(&base, &cache, false, &mut |_| {});
+        assert_eq!(songs[0].unique_id.as_deref(), Some("another"));
     }
 
     #[test]
@@ -901,7 +998,6 @@ mod tests {
         let read = || SONGS_READ.with(|read| read.get());
         let before = read();
         assert_eq!(count_songs_in(tmp.path()), 2);
-        // The hashing scan it replaced read every song: a count that does fails here
         assert_eq!(read(), before);
         // And the counter does see a scan's reads
         let _ = collect_tree(tmp.path(), &ScanCache::default(), false, &mut |_| {});

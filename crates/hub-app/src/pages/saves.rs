@@ -4,7 +4,7 @@ use std::{cell::RefCell, future::Future, path::PathBuf};
 
 use futures::channel::oneshot;
 use gpui_kit::{
-    AnyElement, App, AsyncApp, AsyncWindowContext, Context, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, App, AsyncApp, AsyncWindowContext, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, WeakEntity, Window,
     assets::IconName,
@@ -14,7 +14,6 @@ use gpui_kit::{
         h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
         skeleton::Skeleton,
-        tooltip::Tooltip,
         v_flex,
     },
     div,
@@ -22,17 +21,19 @@ use gpui_kit::{
     px,
 };
 use hub_core::{
-    Error,
+    Error, Guard, Jobs, PickKind, RunningGames,
+    guard::EXPORT_SAVE_EXTENSION,
     services::saves::{self, ImportResult, PortableSave, SLOT_COUNT, SaveEdit, SaveSummary, SavesView},
 };
-use tokio::task::JoinHandle;
 
 use crate::{
-    activity::{self, ActivityArea},
+    activity::{ActivityArea, start_job},
     components::{
-        BadgeTone, ButtonKind, Confirm, Toast, badge, card, confirm, h3, hub_button, push_toast, push_toast_later,
+        BadgeTone, ButtonKind, Confirm, Toast, badge, card, confirm, h3, hub_button, icon_button, show_toast,
+        table_card, table_header, table_row, tip,
     },
     errors::{describe, error_toast},
+    files, fonts,
     i18n::{t, t_args},
     instances::InstanceStore,
     runtime,
@@ -40,11 +41,14 @@ use crate::{
     theme::HubThemeExt as _,
 };
 
-mod files;
 #[cfg(test)]
 mod tests;
 
-/// The instance whose saves are shown.
+/// Column widths; the player takes the rest.
+const SLOT_W: f32 = 140.;
+const UID_W: f32 = 100.;
+const ACTIONS_W: f32 = 220.;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
     id: String,
@@ -92,11 +96,8 @@ fn slot_label(slot: Option<i64>) -> SharedString {
     }
 }
 
-/// Waits for a runtime task; a panic becomes an error.
-async fn join<T>(handle: JoinHandle<T>) -> Result<T, Error> {
-    handle
-        .await
-        .map_err(|e| Error::from(format!("background task failed: {e}")))
+fn notify(cx: &mut AsyncApp, toast: Toast) {
+    cx.update(|cx| show_toast(cx, toast));
 }
 
 /// Opens a confirm dialog; the receiver gets `()` on confirm and fails when dismissed.
@@ -111,11 +112,6 @@ fn ask(window: &mut Window, cx: &mut App, texts: Confirm) -> oneshot::Receiver<(
     rx
 }
 
-/// Shows a toast from an async flow over the window.
-fn show(cx: &mut AsyncWindowContext, toast: Toast) {
-    cx.update(|window, cx| push_toast(window, cx, toast)).ok();
-}
-
 pub struct SavesPage {
     target: Option<Target>,
     saves: Vec<SaveSummary>,
@@ -126,23 +122,20 @@ pub struct SavesPage {
     busy: bool,
     /// newest load; older results are dropped
     load_token: u64,
-    _store: Option<Subscription>,
+    _store: Subscription,
 }
 
 impl SavesPage {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = InstanceStore::try_global(cx);
-        let subscription = store.as_ref().map(|store| {
-            cx.observe(store, |this: &mut Self, _, cx| {
-                // reload on a change of instance only
-                let target = Self::active_target(cx);
-                if target.as_ref().map(|t| &t.id) != this.target.as_ref().map(|t| &t.id) {
-                    this.target = target;
-                    if this.target.is_some() {
-                        this.load(false, false, cx);
-                    }
+        let subscription = cx.observe(&InstanceStore::global(cx), |this: &mut Self, _, cx| {
+            // reload on a change of instance only
+            let target = Self::active_target(cx);
+            if target.as_ref().map(|t| &t.id) != this.target.as_ref().map(|t| &t.id) {
+                this.target = target;
+                if this.target.is_some() {
+                    this.load(false, cx);
                 }
-            })
+            }
         });
         let mut page = Self {
             target: Self::active_target(cx),
@@ -154,52 +147,34 @@ impl SavesPage {
             load_token: 0,
             _store: subscription,
         };
-        page.load(false, false, cx);
+        page.load(false, cx);
         page
     }
 
     fn active_target(cx: &App) -> Option<Target> {
-        let store = InstanceStore::try_global(cx)?;
-        let active = store.read(cx).active()?;
+        let active = InstanceStore::active_instance(cx)?;
         Some(Target {
-            id: active.id.clone(),
             dir: active.dir(),
+            id: active.id,
         })
-    }
-
-    pub fn saves(&self) -> &[SaveSummary] {
-        &self.saves
-    }
-
-    pub fn version(&self) -> Option<&str> {
-        self.version.as_deref()
-    }
-
-    pub fn is_busy(&self) -> bool {
-        self.busy
-    }
-
-    pub fn is_loading(&self) -> bool {
-        self.loading
     }
 
     /// Reads the save list again, rows cleared while reading.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.load(false, false, cx);
+        self.load(false, cx);
     }
 
-    // release_busy: the reload that ends an edit
-    fn load(&mut self, silent: bool, release_busy: bool, cx: &mut Context<Self>) {
+    /// `after_edit`: rows stay while reading, and the page is free again at the end.
+    fn load(&mut self, after_edit: bool, cx: &mut Context<Self>) {
         let Some(target) = self.target.clone() else {
-            if release_busy {
-                self.busy = false;
-                cx.notify();
+            if after_edit {
+                self.release(cx);
             }
             return;
         };
         self.load_token += 1;
         let token = self.load_token;
-        if !silent {
+        if !after_edit {
             self.loading = true;
             self.saves.clear();
             self.version = None;
@@ -210,12 +185,11 @@ impl SavesPage {
             cx,
             async move { saves::load_saves(&guard, &target.dir).await },
             move |this, out, cx| {
-                if release_busy {
+                if after_edit {
                     this.busy = false;
                 }
                 if token == this.load_token {
-                    let out = out.unwrap_or_else(|panic| Err(Error::from(panic.to_string())));
-                    match out {
+                    match runtime::settled(out) {
                         Ok(Some(SavesView { version, saves })) => {
                             this.version = Some(version);
                             this.saves = saves;
@@ -256,20 +230,24 @@ impl SavesPage {
 
     /// Runs an edit of Saves.db3 under a job; `done` turns its result into what follows.
     // the job ends and the toast shows even when the page is gone by then
-    fn spawn_edit<T: Send + 'static>(
+    fn spawn_edit<T, F>(
         &mut self,
-        target: &Target,
+        target: Target,
         cx: &mut Context<Self>,
-        work: impl Future<Output = hub_core::Result<SaveEdit<T>>> + Send + 'static,
+        work: impl FnOnce(Guard, RunningGames, Jobs, PathBuf) -> F,
         error_key: &'static str,
         reload_on_error: bool,
         done: impl FnOnce(T) -> Finish + 'static,
-    ) {
-        let job = activity::start_job(ActivityArea::Home, Some(&target.id), false, cx);
-        let target_id = target.id.clone();
-        let handle = runtime::spawn_detached(work);
+    ) where
+        T: Send + 'static,
+        F: Future<Output = hub_core::Result<SaveEdit<T>>> + Send + 'static,
+    {
+        let job = start_job(ActivityArea::Home, Some(&target.id), false, cx);
+        let b = backend(cx);
+        let work = work(b.guard.clone(), b.games.clone(), b.jobs.clone(), target.dir);
+        let work = runtime::run(work);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let out = join(handle).await.and_then(|out| out);
+            let out = work.await;
             cx.update(|cx| job.end(cx));
             let finish = match out {
                 Ok(SaveEdit::GameRunning) => Finish::toast(Toast::warning(t("saves.error.game_running"))),
@@ -286,11 +264,11 @@ impl SavesPage {
             };
             let Finish { toast, slots, reload } = finish;
             if let Some(toast) = toast {
-                cx.update(|cx| push_toast_later(cx, toast));
+                cx.update(|cx| show_toast(cx, toast));
             }
             this.update(cx, |this, cx| {
                 // save ids repeat across instances
-                if this.target.as_ref().is_some_and(|t| t.id == target_id) {
+                if this.target.as_ref().is_some_and(|t| t.id == target.id) {
                     for (save_id, slot) in slots {
                         if let Some(row) = this.saves.iter_mut().find(|s| s.save_id == save_id) {
                             row.slot = slot;
@@ -298,7 +276,7 @@ impl SavesPage {
                     }
                 }
                 if reload {
-                    this.load(true, true, cx);
+                    this.load(true, cx);
                 } else {
                     this.release(cx);
                 }
@@ -313,14 +291,11 @@ impl SavesPage {
         let Some(target) = self.begin(cx) else {
             return;
         };
-        let b = backend(cx);
-        let (guard, games, jobs) = (b.guard.clone(), b.games.clone(), b.jobs.clone());
         let name = t("saves.new_name").to_string();
-        let dir = target.dir.clone();
         self.spawn_edit(
-            &target,
+            target,
             cx,
-            async move { saves::create_save_in(&guard, &games, &jobs, &dir, &name).await },
+            move |guard, games, jobs, dir| async move { saves::create_save_in(&guard, &games, &jobs, &dir, &name).await },
             "saves.error.create",
             false,
             |created| {
@@ -337,37 +312,27 @@ impl SavesPage {
         if entry.slot.is_some() {
             return;
         }
-        let answer = ask(
-            window,
-            cx,
-            Confirm {
-                title: t("saves.confirm_delete_title"),
-                message: t_args("saves.confirm_delete", &[("name", entry.name.as_str().into())]),
-                confirm_label: t("saves.delete"),
-                cancel_label: t("common.cancel"),
-                danger: true,
-            },
-        );
-        let save_id = entry.save_id;
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            if answer.await.is_ok() {
-                this.update(cx, |this, cx| this.run_delete(save_id, cx)).ok();
-            }
-        })
-        .detach();
+        let texts = Confirm {
+            title: t("saves.confirm_delete_title"),
+            message: t_args("saves.confirm_delete", &[("name", entry.name.as_str().into())]),
+            confirm_label: t("saves.delete"),
+            cancel_label: t("common.cancel"),
+            danger: true,
+        };
+        let (page, save_id) = (cx.entity().downgrade(), entry.save_id);
+        confirm(window, cx, texts, move |_, cx| {
+            page.update(cx, |page, cx| page.run_delete(save_id, cx)).ok();
+        });
     }
 
     fn run_delete(&mut self, save_id: i64, cx: &mut Context<Self>) {
         let Some(target) = self.begin(cx) else {
             return;
         };
-        let b = backend(cx);
-        let (guard, games, jobs) = (b.guard.clone(), b.games.clone(), b.jobs.clone());
-        let dir = target.dir.clone();
         self.spawn_edit(
-            &target,
+            target,
             cx,
-            async move { saves::delete_save_in(&guard, &games, &jobs, &dir, save_id).await },
+            move |guard, games, jobs, dir| async move { saves::delete_save_in(&guard, &games, &jobs, &dir, save_id).await },
             "saves.error.delete",
             false,
             |deleted| {
@@ -391,13 +356,12 @@ impl SavesPage {
         let Some(target) = self.begin(cx) else {
             return;
         };
-        let b = backend(cx);
-        let (guard, games, jobs) = (b.guard.clone(), b.games.clone(), b.jobs.clone());
-        let dir = target.dir.clone();
         self.spawn_edit(
-            &target,
+            target,
             cx,
-            async move { saves::rebind_save_in(&guard, &games, &jobs, &dir, save_id, target_slot).await },
+            move |guard, games, jobs, dir| async move {
+                saves::rebind_save_in(&guard, &games, &jobs, &dir, save_id, target_slot).await
+            },
             "saves.error.rebind",
             // resync the selectors with the file
             true,
@@ -437,42 +401,15 @@ impl SavesPage {
         let guard = backend(cx).guard.clone();
         let entry = entry.clone();
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
-            let save_id = entry.save_id;
-            let read = join(runtime::spawn_detached(async move {
-                saves::export_save_json(&guard, &target.dir, save_id).await
-            }))
-            .await
-            .and_then(|out| out);
-            let written = match read {
-                Ok(None) => {
-                    show(cx, Toast::error(t("saves.error.no_db")));
-                    Ok(false)
-                }
-                Ok(Some(json)) => {
-                    let file_name = saves::export_file_name(&entry.name);
-                    match cx.update(|window, _| files::export_path(window, &t("files.optk_save"), &file_name)) {
-                        Ok(dialog) => match join(runtime::spawn_detached(dialog)).await {
-                            Ok(Some(path)) => join(runtime::spawn_detached(hub_core::writes::export_save(path, json)))
-                                .await
-                                .and_then(|out| out)
-                                .map(|()| true),
-                            Ok(None) => Ok(false),
-                            Err(error) => Err(error),
-                        },
-                        Err(_) => Ok(false),
-                    }
-                }
-                Err(error) => Err(error),
-            };
-            match written {
-                Ok(true) => show(
+            match write_export(guard, target, &entry, cx).await {
+                Ok(true) => notify(
                     cx,
                     Toast::success(t_args("saves.success.export", &[("name", entry.name.as_str().into())])),
                 ),
                 Ok(false) => {}
                 Err(error) => {
                     log::error!("Save export failed: {error}");
-                    show(cx, error_toast("saves.error.export", &error));
+                    notify(cx, error_toast("saves.error.export", &error));
                 }
             }
             this.update(cx, |this, cx| this.release(cx)).ok();
@@ -499,14 +436,13 @@ impl SavesPage {
     }
 
     fn run_import(&mut self, target: Target, entry: SaveSummary, portable: PortableSave, cx: &mut Context<Self>) {
-        let b = backend(cx);
-        let (guard, games, jobs) = (b.guard.clone(), b.games.clone(), b.jobs.clone());
-        let dir = target.dir.clone();
         let save_id = entry.save_id;
         self.spawn_edit(
-            &target,
+            target,
             cx,
-            async move { saves::import_save_in(&guard, &games, &jobs, &dir, &portable, save_id).await },
+            move |guard, games, jobs, dir| async move {
+                saves::import_save_in(&guard, &games, &jobs, &dir, &portable, save_id).await
+            },
             "saves.error.import",
             false,
             move |result| match result {
@@ -587,26 +523,18 @@ impl SavesPage {
             .into_any_element()
     }
 
-    fn header(&self, cx: &App) -> AnyElement {
-        let hub = cx.hub_theme();
-        h_flex()
-            .w_full()
+    fn header(&self, cx: &App) -> Div {
+        table_header(cx)
             .px_2()
             .py_2()
             .gap_3()
-            .border_b_1()
-            .border_color(hub.row_line())
-            .font_weight(FontWeight::BOLD)
-            .text_sm()
-            .child(div().w(px(140.)).child(t("saves.col.slot")))
-            .child(div().flex_1().min_w_0().child(t("saves.col.player")))
-            .child(div().w(px(100.)).child(t("saves.col.uid")))
-            .child(div().w(px(220.)))
-            .into_any_element()
+            .child(div().flex_none().w(px(SLOT_W)).truncate().child(t("saves.col.slot")))
+            .child(div().flex_1().min_w_0().truncate().child(t("saves.col.player")))
+            .child(div().flex_none().w(px(UID_W)).truncate().child(t("saves.col.uid")))
+            .child(div().flex_none().w(px(ACTIONS_W)))
     }
 
-    fn row(&self, entry: &SaveSummary, cx: &mut Context<Self>) -> AnyElement {
-        let hub = cx.hub_theme();
+    fn row(&self, ix: usize, entry: &SaveSummary, cx: &mut Context<Self>) -> AnyElement {
         let id = entry.save_id as u64;
         let uid: SharedString = if entry.save_uid.is_empty() {
             "-".into()
@@ -615,24 +543,33 @@ impl SavesPage {
         };
         let full_uid: SharedString = entry.save_uid.clone().into();
         let mut actions = h_flex()
-            .w(px(220.))
+            .flex_none()
+            .w(px(ACTIONS_W))
             .justify_end()
             .gap_2()
             .child({
                 let entry = entry.clone();
-                hub_button(("saves-export", id), ButtonKind::Green, cx)
-                    .icon(Icon::new(IconName::FileOutput))
-                    .label(t("saves.export"))
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |this, _, window, cx| this.export(&entry, window, cx)))
+                icon_button(
+                    ("saves-export", id),
+                    ButtonKind::Green,
+                    IconName::FileOutput,
+                    "saves.export",
+                    cx,
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, window, cx| this.export(&entry, window, cx)))
             })
             .child({
                 let entry = entry.clone();
-                hub_button(("saves-import", id), ButtonKind::Blue, cx)
-                    .icon(Icon::new(IconName::FileInput))
-                    .label(t("saves.import"))
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |this, _, window, cx| this.import(&entry, window, cx)))
+                icon_button(
+                    ("saves-import", id),
+                    ButtonKind::Blue,
+                    IconName::FileInput,
+                    "saves.import",
+                    cx,
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, window, cx| this.import(&entry, window, cx)))
             });
         // only reserve saves: the game needs its 5 slots filled
         if entry.slot.is_none() {
@@ -645,35 +582,24 @@ impl SavesPage {
                     .on_click(cx.listener(move |this, _, window, cx| this.delete(&entry, window, cx))),
             );
         }
-        h_flex()
+        table_row(ix, cx)
             .id(("saves-row", id))
-            .w_full()
             .px_2()
             .py_1()
             .gap_3()
-            .border_b_1()
-            .border_color(hub.row_line())
-            .hover(|style| style.bg(hub.hover_tint()))
-            .child(div().w(px(140.)).child(self.slot_menu(entry, cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_x_hidden()
-                    .text_ellipsis()
-                    .child(entry.name.clone()),
-            )
+            .items_center()
+            .child(div().flex_none().w(px(SLOT_W)).child(self.slot_menu(entry, cx)))
+            .child(div().flex_1().min_w_0().truncate().child(entry.name.clone()))
             .child(
                 div()
                     .id(("saves-uid", id))
-                    .w(px(100.))
-                    .font_family("monospace")
+                    .flex_none()
+                    .w(px(UID_W))
+                    .font_family(fonts::mono())
                     .text_xs()
                     .opacity(0.75)
                     .child(uid)
-                    .when(!full_uid.is_empty(), |this| {
-                        this.tooltip(move |window, cx| Tooltip::new(full_uid.clone()).build(window, cx))
-                    }),
+                    .when(!full_uid.is_empty(), |this| this.tooltip(tip(full_uid))),
             )
             .child(actions)
             .test_support()
@@ -681,42 +607,64 @@ impl SavesPage {
     }
 }
 
+/// Asks where to export a save, then writes it; false when closed or without a database.
+async fn write_export(
+    guard: Guard,
+    target: Target,
+    entry: &SaveSummary,
+    cx: &mut AsyncWindowContext,
+) -> hub_core::Result<bool> {
+    let save_id = entry.save_id;
+    let read = runtime::run(async move { saves::export_save_json(&guard, &target.dir, save_id).await });
+    let Some(json) = read.await? else {
+        notify(cx, Toast::error(t("saves.error.no_db")));
+        return Ok(false);
+    };
+    let (filter, name) = (t("files.optk_save"), saves::export_file_name(&entry.name));
+    let Ok(dialog) = cx.update(|window, _| files::save(window, &filter, EXPORT_SAVE_EXTENSION, &name)) else {
+        return Ok(false);
+    };
+    let Some(path) = runtime::run(async { Ok(dialog.await) }).await? else {
+        return Ok(false);
+    };
+    runtime::run(hub_core::writes::export_save(path, json)).await?;
+    Ok(true)
+}
+
 /// The import steps before the edit: game check, file, parse and confirm.
 // toasts its own failures; None when the import stops
 async fn pick_and_confirm(
     target: &Target,
     entry: &SaveSummary,
-    games: hub_core::RunningGames,
+    games: RunningGames,
     cx: &mut AsyncWindowContext,
 ) -> Option<PortableSave> {
     let dir = target.dir.clone();
-    let running = join(runtime::runtime().spawn_blocking(move || games.is_running(&dir)))
+    let running = runtime::run_blocking(move || Ok(games.is_running(&dir)))
         .await
         .unwrap_or(false);
     if running {
-        show(cx, Toast::warning(t("saves.error.game_running")));
+        notify(cx, Toast::warning(t("saves.error.game_running")));
         return None;
     }
     let dialog = cx
-        .update(|window, _| files::pick_save(window, &t("files.optk_save")))
+        .update(|window, _| files::pick(window, &t("files.optk_save"), PickKind::Save, false))
         .ok()?;
-    let read = match join(runtime::spawn_detached(dialog)).await {
+    let read = match runtime::run(async { Ok(dialog.await.pop()) }).await {
         Ok(None) => return None,
-        Ok(Some(path)) => join(runtime::spawn_detached(hub_core::guard::read_save_file(path)))
-            .await
-            .and_then(|out| out),
+        Ok(Some(path)) => runtime::run(hub_core::guard::read_save_file(path)).await,
         Err(error) => Err(error),
     };
     let text = match read {
         Ok(text) => text,
         Err(error) => {
             log::error!("Save import failed: {error}");
-            show(cx, error_toast("saves.error.import", &error));
+            notify(cx, error_toast("saves.error.import", &error));
             return None;
         }
     };
     let Some(portable) = PortableSave::parse(&text) else {
-        show(cx, Toast::error(t("saves.error.invalid_file")));
+        notify(cx, Toast::error(t("saves.error.invalid_file")));
         return None;
     };
     // the receiving save, so a mis-clicked row is caught
@@ -757,16 +705,18 @@ impl Render for SavesPage {
             .child(div().flex_1())
             // never disabled by loading: the tab stays recoverable
             .child(
-                hub_button("saves-reload", ButtonKind::Blue, cx)
-                    .icon(Icon::new(IconName::RotateCw))
-                    .label(t("common.reload"))
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                icon_button(
+                    "saves-reload",
+                    ButtonKind::Blue,
+                    IconName::RotateCw,
+                    "common.reload",
+                    cx,
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
             .child(
-                hub_button("saves-create", ButtonKind::Green, cx)
-                    .icon(Icon::new(IconName::Plus))
-                    .label(t("saves.create"))
+                icon_button("saves-create", ButtonKind::Green, IconName::Plus, "saves.create", cx)
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
             );
@@ -799,11 +749,13 @@ impl Render for SavesPage {
         }
 
         if !self.loading && !self.saves.is_empty() {
-            let mut table = v_flex().w_full().child(self.header(cx));
-            for entry in self.saves.clone() {
-                table = table.child(self.row(&entry, cx));
-            }
-            body = body.child(table);
+            let rows: Vec<_> = self
+                .saves
+                .iter()
+                .enumerate()
+                .map(|(ix, entry)| self.row(ix, entry, cx))
+                .collect();
+            body = body.child(table_card(cx).child(self.header(cx)).children(rows));
         }
 
         body = body.child(

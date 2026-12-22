@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use hub_model::artists::{build_song_artists, ArtistRow, SongRow, ARTISTS_DB_URL, ARTISTS_SQL, SONGS_SQL};
-use hub_model::types::SongArtists;
+use hub_model::artists::{build_song_artists, SongRow, ARTISTS_DB_URL, ARTISTS_SQL, SONGS_SQL};
+use hub_model::types::{ArtistLinks, SongArtists};
 use rusqlite::Connection;
 use serde_json::Value;
 
 use super::saves::{js_string, js_truthy, json_of, open_bytes, sql_error, text_or_empty};
 use crate::download::fetch_cached;
-use crate::{Error, Result};
+use crate::library::blocking;
+use crate::Result;
 
 /// Rows of a query, each value as JSON.
 pub(crate) fn query_values(conn: &Connection, sql: &str) -> Result<Vec<Vec<Value>>> {
@@ -35,19 +36,21 @@ fn link(value: &Value) -> Option<String> {
 }
 
 /// songUid to its artists and links, from the bytes of artists_info.db3.
-pub fn song_artists_from_db(bytes: &[u8]) -> Result<HashMap<String, SongArtists>> {
+fn song_artists_from_db(bytes: &[u8]) -> Result<HashMap<String, SongArtists>> {
     let conn = open_bytes(bytes, true)?;
-    let artists: Vec<ArtistRow> = query_values(&conn, ARTISTS_SQL)?
+    let artists: HashMap<String, ArtistLinks> = query_values(&conn, ARTISTS_SQL)?
         .iter()
-        .map(|r| ArtistRow {
-            entry_id: js_string(&r[0]),
-            artist: text_or_empty(&r[1]),
-            youtube: link(&r[2]),
-            soundcloud: link(&r[3]),
-            spotify: link(&r[4]),
-            bandcamp: link(&r[5]),
-            bilibili: link(&r[6]),
-            other: link(&r[7]),
+        .map(|r| {
+            let links = ArtistLinks {
+                artist: text_or_empty(&r[1]),
+                youtube: link(&r[2]),
+                soundcloud: link(&r[3]),
+                spotify: link(&r[4]),
+                bandcamp: link(&r[5]),
+                bilibili: link(&r[6]),
+                other: link(&r[7]),
+            };
+            (js_string(&r[0]), links)
         })
         .collect();
     let songs: Vec<SongRow> = query_values(&conn, SONGS_SQL)?
@@ -59,15 +62,13 @@ pub fn song_artists_from_db(bytes: &[u8]) -> Result<HashMap<String, SongArtists>
             link: link(&r[2]),
         })
         .collect();
-    build_song_artists(&artists, &songs).map_err(|e| Error::from(e.to_string()))
+    Ok(build_song_artists(&artists, &songs)?)
 }
 
 /// Downloads the artists database (cached) and reads every song's credits.
 pub async fn load_song_artists(cache_dir: &Path) -> Result<HashMap<String, SongArtists>> {
     let bytes = fetch_cached(cache_dir, ARTISTS_DB_URL, false).await?;
-    tokio::task::spawn_blocking(move || song_artists_from_db(&bytes))
-        .await
-        .map_err(|e| Error::from(e.to_string()))?
+    blocking(move || song_artists_from_db(&bytes)).await
 }
 
 #[cfg(test)]

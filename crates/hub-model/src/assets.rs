@@ -51,11 +51,9 @@ impl AssetType {
 pub struct AssetInfo {
     pub name: String,
     pub folder: String,
-    pub folder_path: Option<String>,
     pub version: String,
     pub resolution: Option<String>,
     pub creator: Option<String>,
-    pub preview_image: Option<String>,
     /// Size in megabytes.
     pub size: f64,
     pub files_path: Vec<String>,
@@ -78,11 +76,9 @@ impl AssetInfo {
         Some(AssetInfo {
             name: string("Name")?,
             folder: string("Folder")?,
-            folder_path: string("FolderPath"),
             version: string("Version")?,
             resolution: string("Resolution"),
             creator: string("Creator"),
-            preview_image: string("PreviewImage"),
             size: entry.get(&format!("{p}Size"))?.as_f64()?,
             files_path: files?
                 .as_array()?

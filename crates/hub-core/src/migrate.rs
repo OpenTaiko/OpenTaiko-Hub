@@ -1,18 +1,16 @@
 // moves an instance's songs into the shared library
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::fsops::{collect_song_dirs, copy_dir_recursive};
 use crate::guard::Guard;
-use crate::library::resolve_entry_inside;
-use crate::scan::{decode_text, extract_title, is_chart_file, parse_unique_id};
-use crate::Result;
+use crate::library::{blocking, resolve_entry_inside};
+use crate::scan::{decode_text, directive, is_chart_file, parse_unique_id};
+use crate::{Error, Result};
 use md5::{Digest, Md5};
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct SongEntry {
     pub rel_path: String,
     pub unique_id: Option<String>,
@@ -23,29 +21,37 @@ pub struct SongEntry {
     pub modified: Option<i64>,
 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+/// How a song of the instance compares with the library.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MigrationStatus {
+    /// Nothing comparable in the library.
+    New,
+    /// Same song, same chart hashes.
+    Identical,
+    /// Same uniqueId or path, other content.
+    Conflict,
+    /// Its path is taken, or either side holds other songs.
+    Blocked,
+}
+
+#[derive(Clone)]
 pub struct MigrationItem {
-    pub status: String, // "new" | "identical" | "conflict" | "blocked"
+    pub status: MigrationStatus,
     pub src: SongEntry,
     pub dest: Option<SongEntry>,
 }
 
-#[derive(Serialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Default)]
 pub struct MigrationPlan {
     pub items: Vec<MigrationItem>,
     pub new_count: usize,
     pub identical_count: usize,
-    pub conflict_count: usize,
     /// Songs that go in under a free name: path taken, or other songs inside.
     pub blocked_count: usize,
 }
 
-/// What happens to one song of the instance. An unknown value is refused when the
-/// request is read rather than falling through to one of these.
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
+/// What happens to one song of the instance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MigrationAction {
     /// A new song: move it into the shared library.
     Move,
@@ -57,16 +63,14 @@ pub enum MigrationAction {
     KeepBoth,
 }
 
-#[derive(Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct MigrationDecision {
     pub src_rel_path: String,
     pub action: MigrationAction,
     pub dest_rel_path: Option<String>,
 }
 
-#[derive(Serialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Default)]
 pub struct MigrateSummary {
     pub moved: usize,
     pub replaced: usize,
@@ -154,12 +158,10 @@ fn read_song_entry(dir: &Path, base: &Path) -> SongEntry {
     let mut title = None;
     for chart in &charts {
         if let Ok(bytes) = std::fs::read(chart) {
-            let mut hasher = Md5::new();
-            hasher.update(&bytes);
-            md5s.push(hex::encode(hasher.finalize()));
+            md5s.push(hex::encode(Md5::digest(&bytes)));
             if Some(chart) == first_tja {
                 let head = &bytes[..bytes.len().min(64 * 1024)];
-                title = extract_title(&decode_text(head), "TITLE:");
+                title = directive(&decode_text(head), "TITLE:");
             }
         }
     }
@@ -193,8 +195,7 @@ fn scan_entries(base: &Path) -> Vec<SongEntry> {
 }
 
 fn build_plan(src: &Path, dest: &Path) -> MigrationPlan {
-    // Both sides being the same folder means there is nothing to move, and every song
-    // would otherwise be reported as "identical" — whose resolution deletes the source.
+    // the same folder: every song would be "identical", whose resolution deletes the source
     if is_same_dir(src, dest) {
         return MigrationPlan::default();
     }
@@ -211,8 +212,7 @@ fn build_plan(src: &Path, dest: &Path) -> MigrationPlan {
     }
 
     let mut items = Vec::new();
-    let (mut new_count, mut identical_count, mut conflict_count) = (0usize, 0usize, 0usize);
-    let mut blocked_count = 0usize;
+    let (mut new_count, mut identical_count, mut blocked_count) = (0, 0, 0);
     for src_entry in src_entries {
         let dest_match = src_entry
             .unique_id
@@ -230,27 +230,24 @@ fn build_plan(src: &Path, dest: &Path) -> MigrationPlan {
             // a collection, a genre or a file already at this path
             None if path_taken(&dest.join(&src_entry.rel_path)) => {
                 blocked_count += 1;
-                "blocked"
+                MigrationStatus::Blocked
             }
             Some(_) if nested => {
                 blocked_count += 1;
-                "blocked"
+                MigrationStatus::Blocked
             }
             None => {
                 new_count += 1;
-                "new"
+                MigrationStatus::New
             }
             Some(dest_entry) if same_charts(dest_entry, &src_entry) => {
                 identical_count += 1;
-                "identical"
+                MigrationStatus::Identical
             }
-            Some(_) => {
-                conflict_count += 1;
-                "conflict"
-            }
+            Some(_) => MigrationStatus::Conflict,
         };
         items.push(MigrationItem {
-            status: status.to_string(),
+            status,
             src: src_entry,
             dest: dest_match,
         });
@@ -260,31 +257,24 @@ fn build_plan(src: &Path, dest: &Path) -> MigrationPlan {
         items,
         new_count,
         identical_count,
-        conflict_count,
         blocked_count,
     }
 }
 
-/// The same question the guards ask, instead of comparing lowercased strings, which
-/// cannot see through a symlink. Off the UI thread: comparing reads the disk.
+/// `is_same_dir` off the UI thread.
 pub async fn paths_are_same_dir(a: &Path, b: &Path) -> bool {
     let (a, b) = (a.to_path_buf(), b.to_path_buf());
-    tokio::task::spawn_blocking(move || is_same_dir(&a, &b))
+    blocking(move || Ok::<_, Error>(is_same_dir(&a, &b)))
         .await
         .unwrap_or(false)
 }
 
 /// Classifies every song of the Songs folder `src_songs` against `dest_songs`.
-// matched by uniqueId, then by relative path
-// new: nothing comparable in dest; identical: same uniqueId and chart hashes
-// conflict: same uniqueId or path, other content
-// blocked: nothing comparable but its path taken, or either side holds other songs
+// matched by uniqueId, then by relative path; see `MigrationStatus`
 pub async fn plan_migration(guard: &Guard, src_songs: &Path, dest_songs: &Path) -> Result<MigrationPlan> {
     let src = guard.songs_dir(src_songs)?;
     let dest = guard.songs_dir(dest_songs)?;
-    Ok(tokio::task::spawn_blocking(move || build_plan(&src, &dest))
-        .await
-        .map_err(|e| format!("Task failed: {e}"))?)
+    blocking(move || Ok::<_, Error>(build_plan(&src, &dest))).await
 }
 
 fn remove_path(path: &Path) -> Result<(), String> {
@@ -525,9 +515,7 @@ fn apply_plan(src: &Path, dest: &Path, decisions: &[MigrationDecision]) -> Resul
         }
     }
 
-    // Prune the genre folders we just emptied. Leaving them behind would make the game
-    // show a second, empty box next to the shared library's real one, because a stable
-    // instance reads both its local Songs folder and the shared library.
+    // prune the genre folders just emptied: the game would show them as empty boxes
     let mut ancestors: Vec<PathBuf> = seen.into_iter().collect();
     // Deepest first, so a parent can be pruned once its children are gone
     ancestors.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
@@ -542,11 +530,8 @@ fn apply_plan(src: &Path, dest: &Path, decisions: &[MigrationDecision]) -> Resul
     Ok(summary)
 }
 
-/// True when both paths name the same folder on disk, following symlinks.
-///
-/// A raw `==` is not enough: an instance whose Songs folder is a symlink (or a bind
-/// mount) to the shared library spells a different path for the same directory, and
-/// every operation here would then treat the library as a separate copy to prune.
+/// True when both paths name the same folder on disk, following symlinks: an instance's Songs
+/// folder can be a link to the shared library.
 pub(crate) fn is_same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(ca), Ok(cb)) => ca == cb,
@@ -556,8 +541,7 @@ pub(crate) fn is_same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Following symlinks can cycle forever, so the walk is bounded. Real chart trees are a
-/// handful of levels deep.
+/// Bound of a walk that follows links, which can cycle.
 const MAX_CHART_SCAN_DEPTH: usize = 24;
 
 /// True when the folder holds a chart file (scan::is_chart_file) anywhere beneath it.
@@ -573,9 +557,7 @@ fn contains_chart_within(dir: &Path, depth_left: usize) -> bool {
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        // metadata() follows symlinks where DirEntry::file_type() does not. A song
-        // folder linked in from another drive must still count as holding charts,
-        // otherwise the duplicate cleaner reads it as an empty box and deletes it.
+        // follows links: a linked-in song folder holds charts too
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
             Err(_) => continue,
@@ -587,111 +569,50 @@ fn contains_chart_within(dir: &Path, depth_left: usize) -> bool {
         }
     }
     if depth_left == 0 {
-        // Too deep to finish checking. Report "holds charts" when anything is left
-        // unexamined, so a folder is never deleted on an unproven guess.
+        // anything left unexamined counts as charts
         return !subdirs.is_empty();
     }
     subdirs.iter().any(|sub| contains_chart_within(sub, depth_left - 1))
 }
 
-/// True when the folder holds no file at all anywhere beneath it.
-fn is_recursively_empty(dir: &Path) -> bool {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return false,
-    };
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => subdirs.push(entry.path()),
-            Ok(t) if t.is_file() => return false,
-            _ => {}
+/// Removes the folders below `dir` that hold no file at all, then `dir` when it is empty.
+fn prune_empty(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            prune_empty(&entry.path());
         }
     }
-    subdirs.iter().all(|sub| is_recursively_empty(sub))
+    // fails on a folder that is not empty
+    let _ = std::fs::remove_dir(dir);
 }
 
-/// Removes the chart content shipped inside a build's own Songs folder, keeping the
-/// functional scaffolding (the box.def-only boxes such as X1 Favorite, X2 Recent, the
-/// search boxes and the local drop folders).
-///
-/// A local `dotnet publish` copies the repository's whole Songs tree, so an
-/// experimental build would otherwise install its own copies of songs alongside the
-/// shared library. Returns the number of song folders removed.
+/// Removes the songs shipped in a build's own Songs folder, keeping its box.def-only boxes
+/// (X1 Favorite, ...). Returns how many song folders were removed.
 pub async fn strip_song_content(guard: &Guard, songs_dir: &Path) -> Result<usize> {
     let dir = guard.checked(songs_dir)?;
-    Ok(strip_song_content_in(dir.to_string_lossy().into_owned()).await?)
+    blocking(move || Ok::<_, Error>(strip_songs_in(&dir))).await
 }
 
-async fn strip_song_content_in(songs_dir: String) -> Result<usize, String> {
-    tokio::task::spawn_blocking(move || {
-        let base = PathBuf::from(&songs_dir);
-        if !base.is_dir() {
-            return 0;
-        }
-
-        let mut song_dirs = Vec::new();
-        collect_song_dirs(&base, &mut song_dirs);
-        let mut removed = 0;
-        for dir in song_dirs {
-            // Never remove the Songs folder itself, only song folders inside it
-            if dir == base {
-                continue;
-            }
-            if std::fs::remove_dir_all(&dir).is_ok() {
-                removed += 1;
-            }
-        }
-
-        // Drop containers that held nothing but those songs, deepest first
-        let mut leftovers = Vec::new();
-        collect_dirs(&base, &mut leftovers);
-        leftovers.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-        for dir in leftovers {
-            if dir != base && is_recursively_empty(&dir) {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-
-        removed
-    })
-    .await
-    .map_err(|e| format!("Task failed: {e}"))
-}
-
-fn collect_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                let path = entry.path();
-                collect_dirs(&path, out);
-                out.push(path);
-            }
+fn strip_songs_in(base: &Path) -> usize {
+    let mut song_dirs = Vec::new();
+    collect_song_dirs(base, &mut song_dirs);
+    let removed = song_dirs
+        .iter()
+        // never the Songs folder itself
+        .filter(|dir| *dir != base && std::fs::remove_dir_all(dir).is_ok())
+        .count();
+    // containers that held nothing but those songs
+    for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            prune_empty(&entry.path());
         }
     }
+    removed
 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct DuplicateFolder {
     pub rel_path: String,
-    pub file_count: usize,
-}
-
-fn count_files(dir: &Path) -> usize {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return 0,
-    };
-    let mut total = 0;
-    for entry in entries.flatten() {
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => total += count_files(&entry.path()),
-            Ok(t) if t.is_file() => total += 1,
-            _ => {}
-        }
-    }
-    total
 }
 
 /// A chart-less instance folder whose library counterpart holds charts.
@@ -699,117 +620,74 @@ fn is_duplicate_box(path: &Path, counterpart: &Path) -> bool {
     !contains_chart(path) && counterpart.is_dir() && !is_same_dir(path, counterpart) && contains_chart(counterpart)
 }
 
-/// Finds top-level folders in an instance's Songs folder that hold no chart at all while
-/// the shared library has a folder of the same name that does. Because the game reads
-/// both paths, each of these renders as a duplicate, empty box.
-///
-/// Folders with no counterpart in the library are never reported, which is what keeps
-/// the game's own boxes (X1 Favorite, X2 Recent, the search boxes, the local drop
-/// folders) untouched.
+/// Finds top-level folders in an instance's Songs folder that hold no chart while the shared
+/// library has a folder of the same name that does: the game shows each as an empty box.
+// no counterpart, never reported: the game's own boxes (X1 Favorite, ...)
 pub async fn find_duplicate_song_folders(
     guard: &Guard,
     instance_songs: &Path,
     global_songs: &Path,
 ) -> Result<Vec<DuplicateFolder>> {
-    let instance = guard.songs_dir(instance_songs)?;
-    let global = guard.songs_dir(global_songs)?;
-    Ok(find_duplicates_in(
-        instance.to_string_lossy().into_owned(),
-        global.to_string_lossy().into_owned(),
-    )
-    .await?)
+    let (instance, global) = (guard.songs_dir(instance_songs)?, guard.songs_dir(global_songs)?);
+    blocking(move || Ok::<_, Error>(find_duplicates_in(&instance, &global))).await
 }
 
-async fn find_duplicates_in(instance_songs: String, global_songs: String) -> Result<Vec<DuplicateFolder>, String> {
-    tokio::task::spawn_blocking(move || {
-        let src = PathBuf::from(&instance_songs);
-        let dest = PathBuf::from(&global_songs);
-        let mut out = Vec::new();
-        if !src.is_dir() || !dest.is_dir() {
-            return out;
+fn find_duplicates_in(src: &Path, dest: &Path) -> Vec<DuplicateFolder> {
+    let mut out = Vec::new();
+    // never anything when both paths are the same folder
+    if !src.is_dir() || !dest.is_dir() || is_same_dir(src, dest) {
+        return out;
+    }
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir && is_duplicate_box(&entry.path(), &dest.join(entry.file_name())) {
+            out.push(DuplicateFolder {
+                rel_path: entry.file_name().to_string_lossy().to_string(),
+            });
         }
-        // Never report anything when both paths are the same folder
-        if is_same_dir(&src, &dest) {
-            return out;
-        }
-        let entries = match std::fs::read_dir(&src) {
-            Ok(entries) => entries,
-            Err(_) => return out,
-        };
-        for entry in entries.flatten() {
-            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let path = entry.path();
-            let counterpart = dest.join(entry.file_name());
-            if is_duplicate_box(&path, &counterpart) {
-                out.push(DuplicateFolder {
-                    rel_path: entry.file_name().to_string_lossy().to_string(),
-                    file_count: count_files(&path),
-                });
-            }
-        }
-        out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-        out
-    })
-    .await
-    .map_err(|e| format!("Task failed: {e}"))
+    }
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    out
 }
 
-/// Removes the given top-level folders from an instance's Songs folder. Each one is
-/// re-checked to be chart-less and duplicated in the library before deletion, so a
-/// stale UI list can never delete real songs.
+/// Removes the given top-level folders from an instance's Songs folder, each checked again
+/// first: the list may be stale.
 pub async fn remove_duplicate_song_folders(
     guard: &Guard,
     instance_songs: &Path,
     global_songs: &Path,
     rel_paths: Vec<String>,
 ) -> Result<usize> {
-    let instance = guard.songs_dir(instance_songs)?;
-    let global = guard.songs_dir(global_songs)?;
-    Ok(remove_duplicates_in(
-        instance.to_string_lossy().into_owned(),
-        global.to_string_lossy().into_owned(),
-        rel_paths,
-    )
-    .await?)
+    let (instance, global) = (guard.songs_dir(instance_songs)?, guard.songs_dir(global_songs)?);
+    blocking(move || remove_duplicates_in(&instance, &global, &rel_paths)).await
 }
 
-async fn remove_duplicates_in(
-    instance_songs: String,
-    global_songs: String,
-    rel_paths: Vec<String>,
-) -> Result<usize, String> {
-    tokio::task::spawn_blocking(move || {
-        let src = PathBuf::from(&instance_songs);
-        let dest = PathBuf::from(&global_songs);
-        if is_same_dir(&src, &dest) {
-            return Err("Refusing to prune: both paths are the same folder".to_string());
+fn remove_duplicates_in(src: &Path, dest: &Path, rel_paths: &[String]) -> Result<usize, String> {
+    if is_same_dir(src, dest) {
+        return Err("Refusing to prune: both paths are the same folder".to_string());
+    }
+    let mut removed = 0;
+    for rel in rel_paths {
+        // plain child names only, never "." (the Songs folder itself)
+        let mut parts = Path::new(rel).components();
+        if !matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) || rel.contains('/')
+            || rel.contains('\\')
+        {
+            continue;
         }
-        let mut removed = 0;
-        for rel in rel_paths {
-            // Plain child names only: never traverse out of the Songs folder, and never "."
-            // (the Songs folder itself, which is chart-less after stripping)
-            let mut parts = Path::new(&rel).components();
-            if !matches!(
-                (parts.next(), parts.next()),
-                (Some(std::path::Component::Normal(_)), None)
-            ) || rel.contains('/')
-                || rel.contains('\\')
-            {
-                continue;
-            }
-            let path = src.join(&rel);
-            let counterpart = dest.join(&rel);
-            if path.is_dir() && is_duplicate_box(&path, &counterpart) {
-                std::fs::remove_dir_all(&path).map_err(|e| format!("Failed to remove {}: {}", path.display(), e))?;
-                removed += 1;
-            }
+        let path = src.join(rel);
+        if path.is_dir() && is_duplicate_box(&path, &dest.join(rel)) {
+            std::fs::remove_dir_all(&path).map_err(|e| format!("Failed to remove {}: {}", path.display(), e))?;
+            removed += 1;
         }
-        Ok(removed)
-    })
-    .await
-    .map_err(|e| format!("Task failed: {e}"))?
+    }
+    Ok(removed)
 }
 
 /// Carries out the user's decision for each song of a plan.
@@ -824,17 +702,41 @@ pub async fn apply_migration(
     let src = guard.songs_dir(src_songs)?;
     let dest = guard.songs_dir(dest_songs)?;
     let _moving = jobs.in_flight();
-    let applied: std::result::Result<MigrateSummary, String> =
-        tokio::task::spawn_blocking(move || apply_plan(&src, &dest, &decisions))
-            .await
-            .map_err(|e| format!("Task failed: {e}"))?;
-    Ok(applied?)
+    blocking(move || apply_plan(&src, &dest, &decisions)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn item<'a>(plan: &'a MigrationPlan, rel: &str) -> &'a MigrationItem {
+        plan.items.iter().find(|i| i.src.rel_path == rel).expect("item present")
+    }
+
+    fn decide(src_rel: &str, action: MigrationAction, dest_rel: Option<&str>) -> MigrationDecision {
+        MigrationDecision {
+            src_rel_path: src_rel.into(),
+            action,
+            dest_rel_path: dest_rel.map(String::from),
+        }
+    }
+
+    fn read(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    /// An instance's Songs folder and the shared one, neither created yet.
+    fn songs_folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dest) = (tmp.path().join("inst/Songs"), tmp.path().join("global/Songs"));
+        (tmp, src, dest)
+    }
 
     #[test]
     fn a_folder_is_the_same_as_itself_however_it_is_spelled() {
@@ -863,11 +765,7 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
 
         for (src_rel, dest_rel) in [("../../Precious", None), ("01 Pop/Song", Some("../Precious"))] {
-            let decisions = vec![MigrationDecision {
-                src_rel_path: src_rel.into(),
-                action: MigrationAction::UseInstance,
-                dest_rel_path: dest_rel.map(String::from),
-            }];
+            let decisions = vec![decide(src_rel, MigrationAction::UseInstance, dest_rel)];
             assert!(apply_plan(&src, &dest, &decisions).is_err());
         }
         assert!(tmp.path().join("Precious/keep.txt").exists());
@@ -877,22 +775,14 @@ mod tests {
     fn migrating_a_folder_onto_itself_is_refused_rather_than_deleting_it() {
         let tmp = tempfile::tempdir().unwrap();
         let songs = tmp.path().join("Songs");
-        write(
-            &songs.join("01 Pop/Song/oni.tja"),
-            "TITLE:A
-",
-        );
+        write(&songs.join("01 Pop/Song/oni.tja"), "TITLE:A\n");
 
         // The plan must be empty, so the UI never offers the migration...
         let plan = build_plan(&songs, &songs);
         assert!(plan.items.is_empty(), "nothing can be migrated onto itself");
 
         // ...and applying one anyway must refuse instead of deleting the library.
-        let decisions = vec![MigrationDecision {
-            src_rel_path: "01 Pop/Song".into(),
-            action: MigrationAction::KeepGlobal,
-            dest_rel_path: Some("01 Pop/Song".into()),
-        }];
+        let decisions = vec![decide("01 Pop/Song", MigrationAction::KeepGlobal, Some("01 Pop/Song"))];
         let result = apply_plan(&songs, &songs, &decisions);
         assert!(result.is_err(), "applying onto itself must be refused");
         assert!(
@@ -911,9 +801,7 @@ mod tests {
         let elsewhere = tmp.path().join("elsewhere/Song");
         write(&elsewhere.join("oni.tja"), "TITLE:A\n");
 
-        // ...linked into an otherwise chart-less box, the way a user splits a library
-        // across drives. DirEntry::file_type() does not traverse the link, so this used
-        // to read as an empty box and the duplicate cleaner would delete it.
+        // ...linked into an otherwise chart-less box
         let box_dir = tmp.path().join("Songs/01 Pop");
         fs::create_dir_all(&box_dir).unwrap();
         symlink(&elsewhere, box_dir.join("Song")).unwrap();
@@ -947,47 +835,14 @@ mod tests {
             "nothing may be proposed for migration"
         );
 
-        let decisions = vec![MigrationDecision {
-            src_rel_path: "01 Pop/Song".into(),
-            action: MigrationAction::KeepGlobal,
-            dest_rel_path: Some("01 Pop/Song".into()),
-        }];
+        let decisions = vec![decide("01 Pop/Song", MigrationAction::KeepGlobal, Some("01 Pop/Song"))];
         assert!(apply_plan(&instance, &library, &decisions).is_err());
         assert!(library.join("01 Pop/Song/oni.tja").exists(), "the library must survive");
     }
 
     #[test]
-    fn a_folder_whose_charts_are_only_reachable_through_a_link_is_not_empty() {
-        // contains_chart guards a delete, so it must follow links rather than report a
-        // linked-in song folder as a chart-less duplicate box.
-        let tmp = tempfile::tempdir().unwrap();
-        let real = tmp.path().join("real");
-        write(
-            &real.join("Song/oni.tja"),
-            "TITLE:A
-",
-        );
-        assert!(contains_chart(&real), "a plain chart tree holds charts");
-
-        let empty = tmp.path().join("empty");
-        fs::create_dir_all(empty.join("nested")).unwrap();
-        assert!(!contains_chart(&empty), "a box with no charts holds none");
-    }
-
-    fn write(path: &Path, content: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-
-    fn item<'a>(plan: &'a MigrationPlan, rel: &str) -> &'a MigrationItem {
-        plan.items.iter().find(|i| i.src.rel_path == rel).expect("item present")
-    }
-
-    #[test]
     fn classifies_new_identical_and_conflict() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
 
         // New: not in global
         write(&src.join("01 Pop/New/song.tja"), "TITLE:New\n");
@@ -1006,20 +861,17 @@ mod tests {
         let plan = build_plan(&src, &dest);
         assert_eq!(plan.new_count, 1);
         assert_eq!(plan.identical_count, 1);
-        assert_eq!(plan.conflict_count, 1);
-        assert_eq!(item(&plan, "01 Pop/New").status, "new");
-        assert_eq!(item(&plan, "01 Pop/Same").status, "identical");
+        assert_eq!(item(&plan, "01 Pop/New").status, MigrationStatus::New);
+        assert_eq!(item(&plan, "01 Pop/Same").status, MigrationStatus::Identical);
         let conflict = item(&plan, "01 Pop/Diff");
-        assert_eq!(conflict.status, "conflict");
+        assert_eq!(conflict.status, MigrationStatus::Conflict);
         // Conflict is matched by uniqueId even though the global path differs
         assert_eq!(conflict.dest.as_ref().unwrap().rel_path, "05 Anime/DiffElsewhere");
     }
 
     #[test]
     fn apply_moves_discards_and_replaces_then_empties_instance() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
 
         write(&src.join("01 Pop/box.def"), "#TITLE:Pop");
         write(&src.join("01 Pop/New/song.tja"), "TITLE:New\n");
@@ -1031,21 +883,9 @@ mod tests {
         write(&dest.join("05 Old/Diff/uniqueID.json"), "{\"id\":\"d\"}");
 
         let decisions = vec![
-            MigrationDecision {
-                src_rel_path: "01 Pop/New".into(),
-                action: MigrationAction::Move,
-                dest_rel_path: None,
-            },
-            MigrationDecision {
-                src_rel_path: "01 Pop/Same".into(),
-                action: MigrationAction::KeepGlobal,
-                dest_rel_path: Some("01 Pop/Same".into()),
-            },
-            MigrationDecision {
-                src_rel_path: "01 Pop/Diff".into(),
-                action: MigrationAction::UseInstance,
-                dest_rel_path: Some("05 Old/Diff".into()),
-            },
+            decide("01 Pop/New", MigrationAction::Move, None),
+            decide("01 Pop/Same", MigrationAction::KeepGlobal, Some("01 Pop/Same")),
+            decide("01 Pop/Diff", MigrationAction::UseInstance, Some("05 Old/Diff")),
         ];
         let summary = apply_plan(&src, &dest, &decisions).unwrap();
 
@@ -1077,20 +917,14 @@ mod tests {
 
     #[test]
     fn prune_keeps_folders_that_still_hold_charts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
 
         write(&src.join("01 Pop/box.def"), "#TITLE:Pop");
         write(&src.join("01 Pop/Moved/song.tja"), "TITLE:Moved\n");
         write(&src.join("01 Pop/Kept/song.tja"), "TITLE:Kept\n");
 
         // Only migrate one of the two songs
-        let decisions = vec![MigrationDecision {
-            src_rel_path: "01 Pop/Moved".into(),
-            action: MigrationAction::Move,
-            dest_rel_path: None,
-        }];
+        let decisions = vec![decide("01 Pop/Moved", MigrationAction::Move, None)];
         apply_plan(&src, &dest, &decisions).unwrap();
 
         // The genre folder still holds a chart, so it must survive
@@ -1115,12 +949,11 @@ mod tests {
         write(&songs.join("L2 Custom Charts/box.def"), "#TITLE:Custom");
         write(&songs.join("L2 Custom Charts/01 Pop/box.def"), "#TITLE:Pop");
         write(&songs.join("L3 Downloaded Songs/box.def"), "#TITLE:DL");
+        // a container of songs only
+        write(&songs.join("Pack/Deep/Song/song.tja"), "TITLE:P\n");
 
-        let removed = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(strip_song_content_in(songs.to_str().unwrap().into()))
-            .unwrap();
-        assert_eq!(removed, 2, "both song folders should be removed");
+        assert_eq!(strip_songs_in(&songs), 3);
+        assert!(!songs.join("Pack").exists());
 
         // No chart survives anywhere under Songs
         assert!(
@@ -1143,9 +976,7 @@ mod tests {
 
     #[test]
     fn a_loose_tja_at_the_root_does_not_swallow_the_whole_folder() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
 
         // A chart sitting directly in Songs/ next to real song folders
         write(&src.join("Stray.tja"), "TITLE:Stray\n");
@@ -1156,11 +987,7 @@ mod tests {
         assert_eq!(paths, vec!["01 Pop/Song A"], "the root must not be planned as one song");
 
         // Migrating moves the song, never the whole Songs folder
-        let decisions = vec![MigrationDecision {
-            src_rel_path: "01 Pop/Song A".into(),
-            action: MigrationAction::Move,
-            dest_rel_path: None,
-        }];
+        let decisions = vec![decide("01 Pop/Song A", MigrationAction::Move, None)];
         apply_plan(&src, &dest, &decisions).unwrap();
         assert!(src.join("Stray.tja").is_file(), "the loose chart stays where it was");
         assert!(src.is_dir(), "the Songs folder itself is never moved away");
@@ -1170,19 +997,12 @@ mod tests {
     #[test]
     fn strip_is_a_noop_without_a_songs_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("publish/Songs");
-        let removed = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(strip_song_content_in(missing.to_str().unwrap().into()))
-            .unwrap();
-        assert_eq!(removed, 0);
+        assert_eq!(strip_songs_in(&tmp.path().join("publish/Songs")), 0);
     }
 
     #[test]
     fn finds_only_chartless_folders_duplicated_in_the_library() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
 
         // Chart-less leftover whose library counterpart has songs → a duplicate box
         write(&src.join("01 Chapter I/box.def"), "#TITLE:I");
@@ -1198,30 +1018,19 @@ mod tests {
         write(&src.join("L2 Custom Charts/Mine/mine.tja"), "TITLE:Mine\n");
         write(&dest.join("L2 Custom Charts/Other/other.tja"), "TITLE:Other\n");
 
-        let src_s = src.to_str().unwrap();
-        let dest_s = dest.to_str().unwrap();
-        let found = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(find_duplicates_in(src_s.into(), dest_s.into()))
-            .unwrap();
+        let found = find_duplicates_in(&src, &dest);
         let names: Vec<&str> = found.iter().map(|f| f.rel_path.as_str()).collect();
         assert_eq!(names, vec!["01 Chapter I", "S1 Dan-i Dojo"]);
 
         // Removal takes only those, and re-verifies before deleting
-        let removed = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(remove_duplicates_in(
-                src_s.into(),
-                dest_s.into(),
-                vec![
-                    "01 Chapter I".into(),
-                    "S1 Dan-i Dojo".into(),
-                    "X1 Favorite".into(),      // no counterpart: must be refused
-                    "L2 Custom Charts".into(), // holds a chart: must be refused
-                    "../escape".into(),        // path traversal: must be refused
-                ],
-            ))
-            .unwrap();
+        let listed = [
+            "01 Chapter I",
+            "S1 Dan-i Dojo",
+            "X1 Favorite",      // no counterpart: must be refused
+            "L2 Custom Charts", // holds a chart: must be refused
+            "../escape",        // path traversal: must be refused
+        ];
+        let removed = remove_duplicates_in(&src, &dest, &listed.map(String::from)).unwrap();
         assert_eq!(removed, 2);
         assert!(!src.join("01 Chapter I").exists());
         assert!(!src.join("S1 Dan-i Dojo").exists());
@@ -1232,37 +1041,22 @@ mod tests {
 
     #[test]
     fn the_songs_folder_itself_is_never_a_duplicate() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         // A stripped instance library holds no chart, and the shared one does
         write(&src.join("X1 Favorite/box.def"), "#TITLE:Fav");
         write(&dest.join("Pop/Song/song.tja"), "TITLE:S\n");
 
-        let removed = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(remove_duplicates_in(
-                src.to_str().unwrap().into(),
-                dest.to_str().unwrap().into(),
-                vec![".".into(), "".into()],
-            ))
-            .unwrap();
+        let removed = remove_duplicates_in(&src, &dest, &[".".into(), "".into()]).unwrap();
         assert_eq!(removed, 0);
         assert!(src.join("X1 Favorite/box.def").is_file());
     }
 
     #[test]
     fn a_migration_never_names_a_whole_songs_folder() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("Mine/mine.tja"), "TITLE:Mine\n");
         write(&dest.join("Pop/Song/song.tja"), "TITLE:S\n");
-        let decision = MigrationDecision {
-            src_rel_path: "Mine".into(),
-            action: MigrationAction::UseInstance,
-            dest_rel_path: Some(".".into()),
-        };
+        let decision = decide("Mine", MigrationAction::UseInstance, Some("."));
         assert!(apply_plan(&src, &dest, &[decision]).is_err());
         assert!(
             dest.join("Pop/Song/song.tja").is_file(),
@@ -1270,30 +1064,16 @@ mod tests {
         );
     }
 
-    fn decide(src_rel: &str, action: MigrationAction, dest_rel: Option<&str>) -> MigrationDecision {
-        MigrationDecision {
-            src_rel_path: src_rel.into(),
-            action,
-            dest_rel_path: dest_rel.map(String::from),
-        }
-    }
-
-    fn read(path: &Path) -> String {
-        fs::read_to_string(path).unwrap()
-    }
-
     #[test]
     fn a_song_at_the_path_of_a_library_collection_is_blocked_and_never_replaces_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("A/B/a.tja"), "TITLE:Instance\n");
         write(&src.join("A/New/n.tja"), "TITLE:New\n");
         write(&dest.join("A/B/box.def"), "#TITLE:Pack");
         write(&dest.join("A/B/C/x.tja"), "TITLE:Library\n");
 
         let plan = build_plan(&src, &dest);
-        assert_eq!(item(&plan, "A/B").status, "blocked");
+        assert_eq!(item(&plan, "A/B").status, MigrationStatus::Blocked);
         assert!(item(&plan, "A/B").dest.is_none());
         assert_eq!((plan.blocked_count, plan.new_count), (1, 1));
 
@@ -1321,23 +1101,19 @@ mod tests {
 
     #[test]
     fn a_song_directly_in_a_genre_never_replaces_the_library_genre() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("Custom/x.tja"), "TITLE:Loose\n");
         write(&dest.join("Custom/Song/y.tja"), "TITLE:Library\n");
 
         let plan = build_plan(&src, &dest);
-        assert_eq!(item(&plan, "Custom").status, "blocked");
+        assert_eq!(item(&plan, "Custom").status, MigrationStatus::Blocked);
         assert!(apply_plan(&src, &dest, &[decide("Custom", MigrationAction::Move, None)]).is_err());
         assert_eq!(read(&dest.join("Custom/Song/y.tja")), "TITLE:Library\n");
     }
 
     #[test]
     fn keep_both_names_avoid_the_paths_other_songs_take() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("A/B/a.tja"), "TITLE:Blocked\n");
         write(&src.join("A/B (2)/b.tja"), "TITLE:Other\n");
         write(&dest.join("A/B/C/x.tja"), "TITLE:Library\n");
@@ -1354,9 +1130,7 @@ mod tests {
 
     #[test]
     fn a_uid_match_elsewhere_never_removes_the_song_at_the_instance_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("P/Song/s.tja"), "TITLE:Instance\n");
         write(&src.join("P/Song/uniqueID.json"), "{\"id\":\"u\"}");
         write(&dest.join("X/Y/s.tja"), "TITLE:Match\n");
@@ -1366,7 +1140,7 @@ mod tests {
 
         let plan = build_plan(&src, &dest);
         let conflict = item(&plan, "P/Song");
-        assert_eq!(conflict.status, "conflict");
+        assert_eq!(conflict.status, MigrationStatus::Conflict);
         assert_eq!(conflict.dest.as_ref().unwrap().rel_path, "X/Y");
 
         // a stale move onto the other song is refused
@@ -1395,9 +1169,7 @@ mod tests {
 
     #[test]
     fn keep_global_on_a_uid_match_elsewhere_leaves_the_library_alone() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("P/Song/s.tja"), "TITLE:Instance\n");
         write(&dest.join("X/Y/s.tja"), "TITLE:Match\n");
         write(&dest.join("P/Song/other.tja"), "TITLE:Bystander\n");
@@ -1415,9 +1187,7 @@ mod tests {
 
     #[test]
     fn use_instance_replaces_the_matched_song_at_the_same_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("Pop/Song/s.tja"), "TITLE:Instance\n");
         write(&dest.join("Pop/Song/s.tja"), "TITLE:Library\n");
         write(&dest.join("Pop/Song/old.ogg"), "audio");
@@ -1447,9 +1217,7 @@ mod tests {
 
     #[test]
     fn a_changed_dan_course_is_a_conflict() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("S1 Dan/01 Kyuu/kyuu.optktcm"), "{\"title\":\"edited\"}");
         write(&src.join("S1 Dan/01 Kyuu/uniqueID.json"), "{\"id\":\"dan1\"}");
         write(&dest.join("S1 Dan/01 Kyuu/kyuu.optktcm"), "{\"title\":\"original\"}");
@@ -1458,16 +1226,14 @@ mod tests {
         write(&dest.join("S1 Dan/02 Same/same.optktcm"), "{\"title\":\"same\"}");
 
         let plan = build_plan(&src, &dest);
-        assert_eq!(item(&plan, "S1 Dan/01 Kyuu").status, "conflict");
+        assert_eq!(item(&plan, "S1 Dan/01 Kyuu").status, MigrationStatus::Conflict);
         assert_eq!(item(&plan, "S1 Dan/01 Kyuu").src.md5s.len(), 1);
-        assert_eq!(item(&plan, "S1 Dan/02 Same").status, "identical");
+        assert_eq!(item(&plan, "S1 Dan/02 Same").status, MigrationStatus::Identical);
     }
 
     #[test]
     fn a_tower_with_a_changed_optktct_is_a_conflict() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("T/Tower/t.tja"), "TITLE:Tower\n");
         write(&src.join("T/Tower/t.optktct"), "{\"side\":\"normal\"}");
         write(&dest.join("T/Tower/t.tja"), "TITLE:Tower\n");
@@ -1475,7 +1241,7 @@ mod tests {
 
         let plan = build_plan(&src, &dest);
         let tower = item(&plan, "T/Tower");
-        assert_eq!(tower.status, "conflict");
+        assert_eq!(tower.status, MigrationStatus::Conflict);
         assert_eq!(tower.src.md5s.len(), 2);
         assert_eq!(tower.src.title.as_deref(), Some("Tower"));
     }
@@ -1496,9 +1262,7 @@ mod tests {
 
     #[test]
     fn prune_keeps_a_folder_holding_only_dan_courses() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("01 Pop/box.def"), "#TITLE:Pop");
         write(&src.join("01 Pop/Moved/song.tja"), "TITLE:Moved\n");
         write(&src.join("01 Pop/Dan/course.optktcm"), "{}");
@@ -1510,9 +1274,7 @@ mod tests {
 
     #[test]
     fn duplicate_boxes_count_dan_and_tower_charts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         // instance box with only Dan or tower charts: never a duplicate
         write(&src.join("S1 Dan-i Dojo/box.def"), "#TITLE:Dan");
         write(&src.join("S1 Dan-i Dojo/Mine/mine.optktcm"), "{}");
@@ -1523,21 +1285,12 @@ mod tests {
         write(&src.join("S3 Courses/box.def"), "#TITLE:C");
         write(&dest.join("S3 Courses/Course/c.optktcm"), "{}");
 
-        let (src_s, dest_s) = (src.to_str().unwrap(), dest.to_str().unwrap());
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let found = runtime
-            .block_on(find_duplicates_in(src_s.into(), dest_s.into()))
-            .unwrap();
+        let found = find_duplicates_in(&src, &dest);
         let names: Vec<&str> = found.iter().map(|f| f.rel_path.as_str()).collect();
         assert_eq!(names, vec!["S3 Courses"]);
 
-        let removed = runtime
-            .block_on(remove_duplicates_in(
-                src_s.into(),
-                dest_s.into(),
-                vec!["S1 Dan-i Dojo".into(), "S2 Tower".into(), "S3 Courses".into()],
-            ))
-            .unwrap();
+        let listed = ["S1 Dan-i Dojo", "S2 Tower", "S3 Courses"].map(String::from);
+        let removed = remove_duplicates_in(&src, &dest, &listed).unwrap();
         assert_eq!(removed, 1);
         assert!(src.join("S1 Dan-i Dojo/Mine/mine.optktcm").is_file());
         assert!(src.join("S2 Tower/Mine/mine.optktct").is_file());
@@ -1546,9 +1299,7 @@ mod tests {
 
     #[test]
     fn a_target_below_a_library_file_is_refused_before_anything_changes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("P/Song/s.tja"), "TITLE:Instance\n");
         write(&dest.join("X/Y/s.tja"), "TITLE:Match\n");
         write(&src.join("A/B/b.tja"), "TITLE:B\n");
@@ -1566,9 +1317,7 @@ mod tests {
 
     #[test]
     fn a_song_folder_holding_other_songs_is_never_removed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         // instance: loose chart next to a song of its own
         write(&src.join("Custom/loose.tja"), "TITLE:Loose\n");
         write(&src.join("Custom/Mine/m.tja"), "TITLE:Mine\n");
@@ -1579,12 +1328,9 @@ mod tests {
         write(&dest.join("Pop/Song/Extra/e.tja"), "TITLE:Extra\n");
 
         let plan = build_plan(&src, &dest);
-        assert_eq!(item(&plan, "Custom").status, "blocked");
-        assert_eq!(item(&plan, "Pop/Song").status, "blocked");
-        assert_eq!(
-            (plan.blocked_count, plan.identical_count, plan.conflict_count),
-            (2, 0, 0)
-        );
+        assert_eq!(item(&plan, "Custom").status, MigrationStatus::Blocked);
+        assert_eq!(item(&plan, "Pop/Song").status, MigrationStatus::Blocked);
+        assert_eq!((plan.blocked_count, plan.identical_count, plan.new_count), (2, 0, 0));
 
         // stale decisions are refused
         for decision in [
@@ -1608,9 +1354,7 @@ mod tests {
 
     #[test]
     fn keep_global_needs_a_song_folder() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("Pop/box.def"), "#TITLE:Pop");
         write(&src.join("Pop/notes.txt"), "mine");
         fs::create_dir_all(&dest).unwrap();
@@ -1621,12 +1365,13 @@ mod tests {
 
     #[test]
     fn keep_global_needs_the_library_copy_still_there() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("Pop/Song/s.tja"), "TITLE:Same\n");
         write(&dest.join("Pop/Song/s.tja"), "TITLE:Same\n");
-        assert_eq!(item(&build_plan(&src, &dest), "Pop/Song").status, "identical");
+        assert_eq!(
+            item(&build_plan(&src, &dest), "Pop/Song").status,
+            MigrationStatus::Identical
+        );
 
         // library copy gone before apply
         fs::remove_dir_all(dest.join("Pop/Song")).unwrap();
@@ -1642,15 +1387,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_song_spelled_in_another_case_matches_the_library_song() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("inst/Songs");
-        let dest = tmp.path().join("global/Songs");
+        let (_tmp, src, dest) = songs_folders();
         write(&src.join("Pop/song/s.tja"), "TITLE:Same\n");
         write(&dest.join("Pop/Song/s.tja"), "TITLE:Same\n");
 
         let plan = build_plan(&src, &dest);
         let same = item(&plan, "Pop/song");
-        assert_eq!(same.status, "identical");
+        assert_eq!(same.status, MigrationStatus::Identical);
         assert_eq!(same.dest.as_ref().unwrap().rel_path, "Pop/Song");
     }
 }

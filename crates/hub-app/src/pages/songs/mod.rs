@@ -10,8 +10,9 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, ExternalPaths, Image, InteractiveElement as _, IntoElement, ListAlignment,
-    ListState, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Image, InteractiveElement as _, IntoElement,
+    ListAlignment, ListState, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window,
     component::{
         h_flex,
         input::{InputEvent, InputState},
@@ -36,12 +37,14 @@ use hub_model::{
 
 use crate::{
     activity::{ActivityArea, Job, start_job},
-    components::{Confirm, Toast, confirm, instance_bar::open_folder, push_toast_later},
+    browser::open_folder,
+    components::{Confirm, Toast, confirm, show_toast},
     errors::{describe, error_toast},
+    files,
     i18n::{t, t_args},
     instances::InstanceStore,
-    runtime::{self, TaskPanicked},
-    state::Backend,
+    runtime::{self, ReportFn, run_with_reports, settled},
+    state::backend,
 };
 
 mod art;
@@ -58,25 +61,26 @@ pub mod migration;
 pub mod name_prompt;
 
 use art::ArtCache;
+use audio_player::AudioPlayer;
+use box_def_editor::{BoxDefEditor, SaveBoxDef};
 use rows::Row;
 
-/// Live scan results are shown this often.
-const LIVE_SCAN_FLUSH: Duration = Duration::from_millis(300);
-/// Songs a bulk run finished are folded into the library this often.
-const INSTALLED_FLUSH: Duration = Duration::from_millis(250);
+/// Songs found by a first scan, or finished by a bulk run, join the library this often.
+const LIBRARY_FLUSH: Duration = Duration::from_secs(1);
 /// Typing waits this long before the view is rebuilt.
 const SEARCH_DELAY: Duration = Duration::from_millis(150);
 /// Folder images, in the order the game looks for them.
 const JACKET_NAMES: [&str; 3] = ["default.png", "default.jpg", "default.webp"];
 
-/// What the header shows while a bulk download runs.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BulkStatus {
-    pub done: usize,
-    pub total: usize,
-    pub mb_left: f64,
-    /// After a cancel: only the genre folders of the songs that arrived are finished.
-    pub finishing: bool,
+/// A bulk download, and the genre files after it.
+struct BulkRun {
+    job: Job,
+    cancelling: bool,
+    done: usize,
+    total: usize,
+    mb_left: f64,
+    /// after a cancel: only the genre folders of the songs that arrived are finished
+    finishing: bool,
 }
 
 /// An instance whose own Songs folder holds charts to move to the shared library.
@@ -96,20 +100,11 @@ pub struct DuplicateCandidate {
     pub folders: Vec<DuplicateFolder>,
 }
 
-/// Songs found while a scan runs, shown on a first scan.
-#[derive(Default)]
-struct LiveScan {
-    songs: Vec<ScannedSong>,
-    found: usize,
-    dirty: bool,
-}
-
 enum BulkMsg {
     Percent(String, f64),
     Step(BulkStep),
 }
 
-/// Songs tab.
 pub struct SongsPage {
     // soundtrack
     catalog: Vec<Arc<SoundtrackEntry>>,
@@ -123,7 +118,6 @@ pub struct SongsPage {
     scan_found: usize,
     scanning: bool,
     scan_gen: u64,
-    live: LiveScan,
     scan_task: Option<Task<()>>,
     flush_task: Option<Task<()>>,
     // tree, view and rows
@@ -135,8 +129,9 @@ pub struct SongsPage {
     rows_dirty: bool,
     /// library_empty() when the rows were built
     rows_built_empty: bool,
-    rows: Rc<Vec<Row>>,
+    rows: Vec<Row>,
     row_keys: Vec<String>,
+    row_focus: Vec<FocusHandle>,
     list: ListState,
     // browser
     scope: Scope,
@@ -161,14 +156,13 @@ pub struct SongsPage {
     song_audio: Option<PathBuf>,
     // downloads
     progress: HashMap<String, f64>,
-    bulk_busy: bool,
-    bulk_status: Option<BulkStatus>,
-    bulk_job: Option<Job>,
-    bulk_cancel_requested: bool,
+    bulk: Option<BulkRun>,
     active_single: usize,
     remote: RemoteIndex,
     genres: GenreMetadata,
     installed_pending: HashMap<String, LocalSong>,
+    /// the running scan may have passed their folders already
+    installed_in_scan: HashMap<String, LocalSong>,
     installed_timer: Option<Task<()>>,
     // hall of fame, artists
     hof: Option<Arc<HallOfFame>>,
@@ -181,31 +175,27 @@ pub struct SongsPage {
     /// a check ran over a loaded instance list
     instances_checked: bool,
     art: ArtCache,
-    player: Entity<audio_player::AudioPlayer>,
-    folder_detail: Entity<folder_detail::FolderDetail>,
+    player: Entity<AudioPlayer>,
+    box_editor: Entity<BoxDefEditor>,
     _subscriptions: Vec<Subscription>,
 }
 
-/// Shared Songs folder, or the error the old `GetGlobalSongsPath` gave.
-fn songs_base(cx: &gpui_kit::App) -> Result<PathBuf, Error> {
-    cx.try_global::<Backend>()
-        .and_then(|backend| backend.paths.global_songs())
+/// Shared Songs folder; fails when no data folder could be made.
+fn songs_base(cx: &App) -> Result<PathBuf, Error> {
+    backend(cx)
+        .paths
+        .global_songs()
         .ok_or_else(|| Error::from("The Hub has no data folder"))
 }
 
 /// Handles the background work needs.
-fn handles(cx: &gpui_kit::App) -> (Guard, Jobs, PathBuf) {
-    let backend = cx.global::<Backend>();
+fn handles(cx: &App) -> (Guard, Jobs, PathBuf) {
+    let backend = backend(cx);
     (
         backend.guard.clone(),
         backend.jobs.clone(),
         backend.paths.cache_dir.clone(),
     )
-}
-
-/// A task result with a panic turned into an error.
-fn settled<T>(result: Result<Result<T, Error>, TaskPanicked>) -> Result<T, Error> {
-    result.unwrap_or_else(|panic| Err(Error::from(panic.to_string())))
 }
 
 /// uniqueId to the chart as installed, from scanned songs.
@@ -263,29 +253,11 @@ fn rel_join(rel: &str, name: &str) -> String {
     }
 }
 
-/// Asks for files of `kind` in a native dialog.
-async fn pick_paths(filter: String, kind: PickKind, multiple: bool) -> Vec<PathBuf> {
-    let dialog = rfd::AsyncFileDialog::new().add_filter(filter, kind.extensions());
-    if multiple {
-        dialog
-            .pick_files()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| f.path().to_path_buf())
-            .collect()
-    } else {
-        dialog
-            .pick_file()
-            .await
-            .map(|f| vec![f.path().to_path_buf()])
-            .unwrap_or_default()
-    }
-}
-
-/// Picked files after the extension check; the first refused one is the error.
-fn checked_picks(paths: Vec<PathBuf>, kind: PickKind) -> Result<Vec<PathBuf>, Error> {
-    paths.iter().map(|p| hub_core::guard::check_picked(p, kind)).collect()
+/// [`songs_base`]; a failure toasts under `error_key`.
+fn base_or_toast(error_key: &str, cx: &mut App) -> Option<PathBuf> {
+    songs_base(cx)
+        .map_err(|error| show_toast(cx, error_toast(error_key, &error)))
+        .ok()
 }
 
 impl SongsPage {
@@ -299,33 +271,33 @@ impl SongsPage {
         page
     }
 
-    /// The page with nothing loaded.
     fn empty(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx));
-        let (player, folder_detail, folder_events) = parts::make_views(window, cx);
-        let mut subscriptions = vec![
+        let player = cx.new(|cx| AudioPlayer::new(window, cx));
+        let box_editor = cx.new(|cx| BoxDefEditor::new(window, cx));
+        let subscriptions = vec![
             cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     let value = input.read(cx).value().to_string();
                     this.queue_search(value, cx);
                 }
             }),
-            folder_events,
+            cx.subscribe(&box_editor, |this, _, SaveBoxDef(text), cx| {
+                this.save_box_def(text.clone(), cx)
+            }),
             // decoded pictures live in the app until released
             cx.on_release(|this, cx| {
                 art::replace_image(&mut this.folder_jacket, None, cx);
                 this.release_media(cx);
                 this.art.clear(cx);
             }),
-        ];
-        // migration check once the instance list is read
-        if let Some(store) = InstanceStore::try_global(cx) {
-            subscriptions.push(cx.observe(&store, |this, store, cx| {
+            // migration check once the instance list is read
+            cx.observe(&InstanceStore::global(cx), |this, store, cx| {
                 if store.read(cx).ready() && !this.instances_checked && !this.scanning {
                     this.check_migrations(cx);
                 }
-            }));
-        }
+            }),
+        ];
         Self {
             catalog: Vec::new(),
             catalog_by_id: Arc::default(),
@@ -337,7 +309,6 @@ impl SongsPage {
             scan_found: 0,
             scanning: false,
             scan_gen: 0,
-            live: LiveScan::default(),
             scan_task: None,
             flush_task: None,
             library: build_library_tree(&BuildInput {
@@ -354,8 +325,9 @@ impl SongsPage {
             view_dirty: true,
             rows_dirty: true,
             rows_built_empty: false,
-            rows: Rc::new(Vec::new()),
+            rows: Vec::new(),
             row_keys: Vec::new(),
+            row_focus: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             scope: Scope::All,
             search: String::new(),
@@ -376,14 +348,12 @@ impl SongsPage {
             song_jacket: None,
             song_audio: None,
             progress: HashMap::new(),
-            bulk_busy: false,
-            bulk_status: None,
-            bulk_job: None,
-            bulk_cancel_requested: false,
+            bulk: None,
             active_single: 0,
             remote: RemoteIndex::default(),
             genres: GenreMetadata::default(),
             installed_pending: HashMap::new(),
+            installed_in_scan: HashMap::new(),
             installed_timer: None,
             hof: None,
             artists: Arc::default(),
@@ -394,7 +364,7 @@ impl SongsPage {
             instances_checked: false,
             art: ArtCache::default(),
             player,
-            folder_detail,
+            box_editor,
             _subscriptions: subscriptions,
         }
     }
@@ -407,24 +377,29 @@ impl SongsPage {
 
     /// Rows are blocked while scanning or while a bulk run owns them.
     fn rows_disabled(&self) -> bool {
-        self.bulk_busy || self.scanning
+        self.bulk.is_some() || self.scanning
     }
 
     /// A folder run needs the tab to itself.
     fn bulk_disabled(&self) -> bool {
-        self.bulk_busy || self.song_busy() || self.scanning
+        self.rows_disabled() || self.song_busy()
     }
 
     fn library_empty(&self) -> bool {
         !self.scanning && self.library.installed_count == 0 && self.library.total_count > 0
     }
 
+    #[cfg(test)]
     pub fn scanning(&self) -> bool {
         self.scanning
     }
 
-    pub fn library(&self) -> &LibraryFolder {
-        &self.library
+    /// Scores on Oni of "a", "pop-natsu" and "pop-outdated", as if fetched.
+    #[cfg(test)]
+    pub(crate) fn set_hof(&mut self, cx: &mut Context<Self>) {
+        let hof = HallOfFame::from_bytes(include_bytes!("hof.db3")).unwrap();
+        self.hof = Some(Arc::new(hof));
+        cx.notify();
     }
 
     pub fn selected_entry(&self) -> Option<&LibraryEntry> {
@@ -519,8 +494,8 @@ impl SongsPage {
         self.scanning = true;
         self.scan_found = 0;
         self.scan_gen += 1;
-        self.live = LiveScan::default();
         self.flush_task = None;
+        self.installed_in_scan.clear();
         cx.notify();
         let generation = self.scan_gen;
         // a library already on screen stays until the result replaces it
@@ -528,61 +503,47 @@ impl SongsPage {
         let base = match songs_base(cx) {
             Ok(base) => base,
             Err(error) => {
-                push_toast_later(cx, error_toast("songs.error.scan_failed", &error));
+                show_toast(cx, error_toast("songs.error.scan_failed", &error));
                 self.scanning = false;
                 self.check_migrations(cx);
                 return;
             }
         };
         let (guard, _, _) = handles(cx);
-        let (tx, rx) = runtime::progress_channel::<hub_core::scan::ScanEvent>();
-        runtime::drain_progress(cx, rx, move |this, event, cx| {
-            this.on_scan_event(generation, show_live, event, cx)
+        let (tx, rx) = runtime::progress_channel::<hub_core::scan::ScanProgress>();
+        runtime::drain_progress(cx, rx, move |this, progress, cx| {
+            this.on_scan_progress(generation, progress, cx)
         })
         .detach();
         self.scan_task = Some(runtime::spawn_on(
             cx,
             async move {
-                let on_event: hub_core::scan::ScanEventFn = Arc::new(move |event| {
-                    tx.send(event).ok();
+                let on_progress: hub_core::scan::ScanProgressFn = Arc::new(move |progress| {
+                    tx.send(progress).ok();
                 });
-                hub_core::scan::scan_songs(&guard, &base, Some(show_live), on_event).await
+                hub_core::scan::scan_songs(&guard, &base, show_live, on_progress).await
             },
             move |this, result, cx| this.scan_done(generation, settled(result), cx),
         ));
     }
 
-    fn on_scan_event(
-        &mut self,
-        generation: u64,
-        show_live: bool,
-        event: hub_core::scan::ScanEvent,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scan_progress(&mut self, generation: u64, progress: hub_core::scan::ScanProgress, cx: &mut Context<Self>) {
         if generation != self.scan_gen || !self.scanning {
             return;
         }
-        let hub_core::scan::ScanEvent::Progress { songs_found, batch, .. } = event;
-        self.live.found = songs_found;
-        if !batch.is_empty() {
-            self.live.songs.extend(batch);
-            self.live.dirty = true;
+        self.scan_found = progress.songs_found;
+        // a batch comes only when the scan shows its songs
+        if progress.batch.is_empty() {
+            return;
         }
+        self.all_scanned.extend(progress.batch);
         if self.flush_task.is_none() {
             self.flush_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(LIVE_SCAN_FLUSH).await;
+                cx.background_executor().timer(LIBRARY_FLUSH).await;
                 this.update(cx, |this, cx| {
                     this.flush_task = None;
-                    if generation != this.scan_gen || !this.scanning {
-                        return;
-                    }
-                    this.scan_found = this.live.found;
-                    if this.live.dirty && show_live {
-                        this.live.dirty = false;
-                        this.all_scanned = this.live.songs.clone();
-                        this.current_songs = installed_of(&this.all_scanned);
-                        this.tree_dirty = true;
-                    }
+                    this.current_songs = installed_of(&this.all_scanned);
+                    this.tree_dirty = true;
                     cx.notify();
                 })
                 .ok();
@@ -605,16 +566,16 @@ impl SongsPage {
                 // the result is authoritative; events were for live display
                 self.all_scanned = result.songs;
                 self.current_songs = installed_of(&self.all_scanned);
+                self.current_songs.extend(self.installed_in_scan.drain());
                 self.scanned_genres = result.genres.into_iter().map(|g| (g.rel_path.clone(), g)).collect();
                 self.scan_found = self.all_scanned.len();
                 self.genres.forget_written();
                 self.tree_dirty = true;
             }
             Err(error) => {
-                push_toast_later(cx, error_toast("songs.error.scan_failed", &error));
+                show_toast(cx, error_toast("songs.error.scan_failed", &error));
             }
         }
-        self.live = LiveScan::default();
         self.scanning = false;
         self.check_migrations(cx);
         cx.notify();
@@ -624,9 +585,9 @@ impl SongsPage {
 
     /// Looks inside every instance for songs to move and for duplicate empty folders.
     fn check_migrations(&mut self, cx: &mut Context<Self>) {
-        let store = InstanceStore::try_global(cx);
-        self.instances_checked = store.as_ref().is_some_and(|s| s.read(cx).ready());
-        let instances: Vec<Instance> = store.map(|store| store.read(cx).list().to_vec()).unwrap_or_default();
+        let store = InstanceStore::global(cx);
+        self.instances_checked = store.read(cx).ready();
+        let instances = store.read(cx).list().to_vec();
         let Ok(global) = songs_base(cx) else {
             log::error!("Migration check failed: the Hub has no data folder");
             return;
@@ -713,16 +674,13 @@ impl SongsPage {
             move |this, result, cx| {
                 match settled(result) {
                     Ok(removed) => {
-                        push_toast_later(
+                        show_toast(
                             cx,
-                            Toast::success(t_args(
-                                "songs.duplicates.success",
-                                &[("count", (removed as f64).into())],
-                            )),
+                            Toast::success(t_args("songs.duplicates.success", &[("count", removed.into())])),
                         );
                         this.duplicate_candidates.retain(|c| c.instance.id != instance_id);
                     }
-                    Err(error) => push_toast_later(cx, error_toast("songs.duplicates.error", &error)),
+                    Err(error) => show_toast(cx, error_toast("songs.duplicates.error", &error)),
                 }
                 this.duplicate_busy = false;
                 cx.notify();
@@ -796,10 +754,15 @@ impl SongsPage {
             let keys: Vec<String> = rows.iter().map(Row::key).collect();
             let (range, count) = rows::splice_range(&self.row_keys, &keys);
             if !range.is_empty() || count > 0 {
-                self.list.splice(range, count);
+                let focus: Vec<_> = (0..count)
+                    .map(|_| cx.focus_handle().tab_index(0).tab_stop(true))
+                    .collect();
+                self.list
+                    .splice_focusable(range.clone(), focus.iter().cloned().map(Some));
+                self.row_focus.splice(range, focus);
             }
             self.row_keys = keys;
-            self.rows = Rc::new(rows);
+            self.rows = rows;
             self.rows_dirty = false;
             self.request_genre_art(cx);
         }
@@ -822,11 +785,6 @@ impl SongsPage {
         for url in urls {
             self.fetch_art(url, true, cx);
         }
-    }
-
-    /// Fetches a song jacket of the soundtrack repository once.
-    fn request_art(&mut self, url: String, cx: &mut Context<Self>) {
-        self.fetch_art(url, false, cx);
     }
 
     /// Fetches a picture of the soundtrack repository once; `keep` exempts it from the jacket limit.
@@ -959,6 +917,7 @@ impl SongsPage {
         self.selected_key = None;
         self.box_text = None;
         self.box_file_exists = false;
+        self.box_editor.update(cx, |editor, _| editor.clear());
         self.load_folder_jacket(rel.clone(), cx);
         cx.notify();
         if !on_disk {
@@ -995,6 +954,10 @@ impl SongsPage {
     }
 
     fn load_folder_jacket(&mut self, rel: String, cx: &mut Context<Self>) {
+        // the selection may have moved on
+        if self.selected_folder.as_deref() != Some(rel.as_str()) {
+            return;
+        }
         art::replace_image(&mut self.folder_jacket, None, cx);
         let Ok(base) = songs_base(cx) else {
             return;
@@ -1039,7 +1002,7 @@ impl SongsPage {
         }
     }
 
-    fn release_media(&mut self, cx: &mut gpui_kit::App) {
+    fn release_media(&mut self, cx: &mut App) {
         self.media_for = None;
         art::replace_image(&mut self.song_jacket, None, cx);
         self.song_audio = None;
@@ -1084,14 +1047,10 @@ impl SongsPage {
 
     /// Names already used under `parent_rel`, lowercased.
     pub fn taken_under(&self, parent_rel: &str) -> HashSet<String> {
-        let parent = if parent_rel.is_empty() {
-            Some(&self.library)
-        } else {
-            find_folder(&self.library, parent_rel)
-        };
+        let parent = find_folder(&self.library, parent_rel);
         let mut names = HashSet::new();
         for child in parent.into_iter().flat_map(|p| p.children.values()) {
-            names.insert(child.raw_name.to_lowercase());
+            names.insert(child.name.to_lowercase());
             names.insert(child.label.to_lowercase());
         }
         names
@@ -1099,12 +1058,8 @@ impl SongsPage {
 
     /// Creates a genre folder and selects it.
     pub fn create_folder(&mut self, parent_rel: String, wanted: String, window: &mut Window, cx: &mut Context<Self>) {
-        let base = match songs_base(cx) {
-            Ok(base) => base,
-            Err(error) => {
-                push_toast_later(cx, error_toast("songs.folder.create_failed", &error));
-                return;
-            }
+        let Some(base) = base_or_toast("songs.folder.create_failed", cx) else {
+            return;
         };
         let (guard, _, _) = handles(cx);
         let name = wanted.clone();
@@ -1114,7 +1069,7 @@ impl SongsPage {
             async move { hub_core::library::create_genre_folder(&guard, &base, &parent_rel, &name).await },
             move |this, result, window, cx| match settled(result) {
                 Ok(created) => {
-                    push_toast_later(
+                    show_toast(
                         cx,
                         Toast::success(t_args("songs.folder.created", &[("name", wanted.as_str().into())])),
                     );
@@ -1133,7 +1088,7 @@ impl SongsPage {
                     // declined: selection and edits stay
                     this.confirm_discard(window, cx, move |this, _, cx| this.show_folder(created, cx));
                 }
-                Err(error) => push_toast_later(cx, error_toast("songs.folder.create_failed", &error)),
+                Err(error) => show_toast(cx, error_toast("songs.folder.create_failed", &error)),
             },
         )
         .detach();
@@ -1147,9 +1102,9 @@ impl SongsPage {
         let (label, count) = (folder.label.clone(), folder.installed_count);
         let message = t_args(
             "songs.folder.delete_confirm",
-            &[("name", label.as_str().into()), ("count", (count as f64).into())],
+            &[("name", label.as_str().into()), ("count", count.into())],
         );
-        self.ask_delete(rel.to_string(), label, message, true, window, cx);
+        self.ask_delete(rel.to_string(), label, message, window, cx);
     }
 
     /// Asks, then deletes a chart of the user's own.
@@ -1159,7 +1114,7 @@ impl SongsPage {
         };
         let (rel, label) = (entry.rel_path.clone(), entry.label.clone());
         let message = t_args("songs.folder.delete_song_confirm", &[("name", label.as_str().into())]);
-        self.ask_delete(rel, label, message, false, window, cx);
+        self.ask_delete(rel, label, message, window, cx);
     }
 
     fn ask_delete(
@@ -1167,7 +1122,6 @@ impl SongsPage {
         rel: String,
         label: String,
         message: SharedString,
-        folder: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1184,19 +1138,14 @@ impl SongsPage {
             },
             move |_, cx| {
                 let (rel, label) = (rel.clone(), label.clone());
-                page.update(cx, |this, cx| this.delete_entry(rel, label, folder, cx))
-                    .ok();
+                page.update(cx, |this, cx| this.delete_entry(rel, label, cx)).ok();
             },
         );
     }
 
-    fn delete_entry(&mut self, rel: String, label: String, folder: bool, cx: &mut Context<Self>) {
-        let base = match songs_base(cx) {
-            Ok(base) => base,
-            Err(error) => {
-                push_toast_later(cx, error_toast("songs.folder.delete_failed", &error));
-                return;
-            }
+    fn delete_entry(&mut self, rel: String, label: String, cx: &mut Context<Self>) {
+        let Some(base) = base_or_toast("songs.folder.delete_failed", cx) else {
+            return;
         };
         let (guard, _, _) = handles(cx);
         let for_rel = rel.clone();
@@ -1206,18 +1155,13 @@ impl SongsPage {
             move |this, result, cx| {
                 match settled(result) {
                     Ok(()) => {
-                        push_toast_later(
+                        show_toast(
                             cx,
                             Toast::success(t_args("songs.folder.deleted", &[("name", label.as_str().into())])),
                         );
-                        if folder {
-                            this.selected_folder = None;
-                        } else {
-                            this.selected_key = None;
-                        }
                         this.drop_under(&rel);
                     }
-                    Err(error) => push_toast_later(cx, error_toast("songs.folder.delete_failed", &error)),
+                    Err(error) => show_toast(cx, error_toast("songs.folder.delete_failed", &error)),
                 }
                 cx.notify();
             },
@@ -1231,6 +1175,8 @@ impl SongsPage {
         self.all_scanned.retain(|song| !under(&song.rel_path));
         self.current_songs.retain(|_, song| !under(&song.chart_relative_path));
         self.scanned_genres.retain(|path, _| !under(path));
+        self.selected_folder.take_if(|path| under(path));
+        self.selected_key.take_if(|key| under(key));
         self.tree_dirty = true;
     }
 
@@ -1239,12 +1185,8 @@ impl SongsPage {
         let Some(rel) = self.selected_folder_node().map(|f| f.rel_path.clone()) else {
             return;
         };
-        let base = match songs_base(cx) {
-            Ok(base) => base,
-            Err(error) => {
-                push_toast_later(cx, error_toast("songs.folder.box_save_failed", &error));
-                return;
-            }
+        let Some(base) = base_or_toast("songs.folder.box_save_failed", cx) else {
+            return;
         };
         self.saving_box = true;
         cx.notify();
@@ -1260,14 +1202,14 @@ impl SongsPage {
                             this.box_file_exists = true;
                             this.box_text = Some(text.clone());
                         }
-                        push_toast_later(cx, Toast::success(t("songs.folder.box_saved")));
+                        show_toast(cx, Toast::success(t("songs.folder.box_saved")));
                         // only the folder's own title can have moved
                         if let Some(known) = this.scanned_genres.get_mut(&rel) {
                             known.title = box_title(&text);
                             this.tree_dirty = true;
                         }
                     }
-                    Err(error) => push_toast_later(cx, error_toast("songs.folder.box_save_failed", &error)),
+                    Err(error) => show_toast(cx, error_toast("songs.folder.box_save_failed", &error)),
                 }
                 this.saving_box = false;
                 cx.notify();
@@ -1278,15 +1220,9 @@ impl SongsPage {
 
     /// Opens a collection, or one song's folder, of the shared library.
     pub fn open_genre_folder(&mut self, rel: &str, cx: &mut Context<Self>) {
-        let path = match songs_base(cx) {
-            Ok(base) if rel.is_empty() => base,
-            Ok(base) => base.join(rel),
-            Err(error) => {
-                push_toast_later(cx, error_toast("songs.error.open_folder", &error));
-                return;
-            }
-        };
-        open_folder(path, cx);
+        if let Some(base) = base_or_toast("songs.error.open_folder", cx) {
+            open_folder(if rel.is_empty() { base } else { base.join(rel) }, cx);
+        }
     }
 
     /// Creates the shared Songs folder when missing, then opens it.
@@ -1297,7 +1233,7 @@ impl SongsPage {
             async move { hub_core::library::ensure_global_songs(&guard).await },
             |_, result, cx| match settled(result) {
                 Ok(path) => open_folder(path, cx),
-                Err(error) => push_toast_later(cx, error_toast("songs.error.open_folder", &error)),
+                Err(error) => show_toast(cx, error_toast("songs.error.open_folder", &error)),
             },
         )
         .detach();
@@ -1317,7 +1253,7 @@ impl SongsPage {
         cx.notify();
         match self.drop_target() {
             Some(rel) => self.import_archives(rel, paths, cx),
-            None => push_toast_later(cx, Toast::warning(t("songs.folder.drop_needs_folder"))),
+            None => show_toast(cx, Toast::warning(t("songs.folder.drop_needs_folder"))),
         }
     }
 
@@ -1326,12 +1262,8 @@ impl SongsPage {
         if archives.is_empty() || self.importing {
             return;
         }
-        let base = match songs_base(cx) {
-            Ok(base) => base,
-            Err(error) => {
-                push_toast_later(cx, error_toast("songs.folder.import_failed", &error));
-                return;
-            }
+        let Some(base) = base_or_toast("songs.folder.import_failed", cx) else {
+            return;
         };
         self.importing = true;
         let job = start_job(ActivityArea::Songs, None, false, cx);
@@ -1343,18 +1275,15 @@ impl SongsPage {
             move |this, result, cx| {
                 match settled(result) {
                     Ok(report) => {
-                        if !report.charts.is_empty() {
-                            push_toast_later(
+                        if report.charts > 0 {
+                            show_toast(
                                 cx,
-                                Toast::success(t_args(
-                                    "songs.folder.imported",
-                                    &[("count", (report.charts.len() as f64).into())],
-                                )),
+                                Toast::success(t_args("songs.folder.imported", &[("count", report.charts.into())])),
                             );
                             this.crawl_songs(cx);
                         }
                         if !report.rejected.is_empty() {
-                            push_toast_later(
+                            show_toast(
                                 cx,
                                 Toast::error(t_args(
                                     "songs.folder.import_rejected",
@@ -1363,7 +1292,7 @@ impl SongsPage {
                             );
                         }
                     }
-                    Err(error) => push_toast_later(cx, error_toast("songs.folder.import_failed", &error)),
+                    Err(error) => show_toast(cx, error_toast("songs.folder.import_failed", &error)),
                 }
                 this.importing = false;
                 job.end(cx);
@@ -1374,27 +1303,25 @@ impl SongsPage {
     }
 
     /// Picks chart archives for `rel`, then imports them.
-    pub fn pick_archives(&mut self, rel: String, cx: &mut Context<Self>) {
-        let filter = t("files.chart_archives").to_string();
+    pub fn pick_archives(&mut self, rel: String, window: &mut Window, cx: &mut Context<Self>) {
         runtime::spawn_on(
             cx,
-            pick_paths(filter, PickKind::ChartArchive, true),
-            move |this, result, cx| {
-                let picked = result
-                    .map_err(|panic| Error::from(panic.to_string()))
-                    .and_then(|paths| checked_picks(paths, PickKind::ChartArchive));
-                match picked {
-                    Ok(paths) => this.import_archives(rel, paths, cx),
-                    Err(error) => push_toast_later(cx, error_toast("songs.folder.import_failed", &error)),
-                }
+            files::pick(window, &t("files.chart_archives"), PickKind::ChartArchive, true),
+            move |this, picked, cx| match picked {
+                Ok(paths) => this.import_archives(rel, paths, cx),
+                Err(panic) => show_toast(
+                    cx,
+                    error_toast("songs.folder.import_failed", &Error::from(panic.to_string())),
+                ),
             },
         )
         .detach();
     }
 
     /// Picks an image and makes it the folder's box art.
-    pub fn pick_jacket(&mut self, rel: String, cx: &mut Context<Self>) {
+    pub fn pick_jacket(&mut self, rel: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pick_image(
+            window,
             cx,
             move |guard, base, source| async move {
                 let name = hub_core::library::set_folder_jacket(&guard, &base, &rel, &source).await?;
@@ -1405,8 +1332,9 @@ impl SongsPage {
     }
 
     /// Picks an image and makes it a chart's own jacket.
-    pub fn pick_song_preimage(&mut self, rel: String, cx: &mut Context<Self>) {
+    pub fn pick_song_preimage(&mut self, rel: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pick_image(
+            window,
             cx,
             move |guard, base, source| async move {
                 let name = hub_core::library::set_song_preimage(&guard, &base, &rel, &source).await?;
@@ -1418,6 +1346,7 @@ impl SongsPage {
 
     fn pick_image<F, Fut>(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
         apply: F,
         reload: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
@@ -1425,28 +1354,27 @@ impl SongsPage {
         F: FnOnce(Guard, PathBuf, PathBuf) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<(String, String), Error>> + Send,
     {
-        let filter = t("files.images").to_string();
+        let pick = files::pick(window, &t("files.images"), PickKind::Image, false);
         let (guard, _, _) = handles(cx);
         let base = songs_base(cx);
         runtime::spawn_on(
             cx,
             async move {
-                let Some(picked) = pick_paths(filter, PickKind::Image, false).await.pop() else {
+                let Some(picked) = pick.await.pop() else {
                     return Ok(None);
                 };
-                let source = hub_core::guard::check_picked(&picked, PickKind::Image)?;
-                apply(guard, base?, source).await.map(Some)
+                apply(guard, base?, picked).await.map(Some)
             },
             move |this, result, cx| match settled(result) {
                 Ok(None) => {}
                 Ok(Some((name, rel))) => {
-                    push_toast_later(
+                    show_toast(
                         cx,
                         Toast::success(t_args("songs.box.jacket_saved", &[("name", name.into())])),
                     );
                     reload(this, rel, cx);
                 }
-                Err(error) => push_toast_later(cx, error_toast("songs.box.jacket_failed", &error)),
+                Err(error) => show_toast(cx, error_toast("songs.box.jacket_failed", &error)),
             },
         )
         .detach();
@@ -1486,12 +1414,15 @@ impl SongsPage {
     }
 
     fn record_installed(&mut self, id: String, song: LocalSong, batched: bool, cx: &mut Context<Self>) {
+        if self.scanning {
+            self.installed_in_scan.insert(id.clone(), song.clone());
+        }
         self.installed_pending.insert(id, song);
         if !batched {
             self.flush_installed(cx);
         } else if self.installed_timer.is_none() {
             self.installed_timer = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(INSTALLED_FLUSH).await;
+                cx.background_executor().timer(LIBRARY_FLUSH).await;
                 this.update(cx, |this, cx| this.flush_installed(cx)).ok();
             }));
         }
@@ -1501,11 +1432,11 @@ impl SongsPage {
     pub fn download_song(&mut self, song: Arc<SoundtrackEntry>, cx: &mut Context<Self>) {
         // the scan's result would clobber this download's bookkeeping
         if self.scanning {
-            push_toast_later(cx, Toast::warning(t("songs.error.scanning")));
+            show_toast(cx, Toast::warning(t("songs.error.scanning")));
             return;
         }
         let id = song.unique_id.clone();
-        if self.bulk_busy || self.progress.contains_key(&id) {
+        if self.bulk.is_some() || self.progress.contains_key(&id) {
             return;
         }
         self.active_single += 1;
@@ -1523,20 +1454,9 @@ impl SongsPage {
         let (remote, genres) = (self.remote.clone(), self.genres.clone());
         let job_id = job.id().to_string();
 
-        let (tx, rx) = runtime::progress_channel::<f64>();
-        let progress_id = id.clone();
-        runtime::drain_progress(cx, rx, move |this, percent, _| {
-            if let Some(shown) = this.progress.get_mut(&progress_id) {
-                *shown = percent;
-            }
-        })
-        .detach();
-        runtime::spawn_on(
-            cx,
-            async move {
-                let on_percent: hub_core::services::soundtrack::PercentFn = Arc::new(move |p| {
-                    tx.send(p).ok();
-                });
+        let shown_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let work = move |on_percent| async move {
                 let outcome = hub_core::services::soundtrack::install_song(
                     &guard,
                     &jobs,
@@ -1561,24 +1481,30 @@ impl SongsPage {
                     }
                 }
                 (outcome, updates)
-            },
-            move |this, result, cx| {
+            };
+            let on_percent = |this: &mut Self, percent, _: &mut Context<Self>| {
+                if let Some(shown) = this.progress.get_mut(&shown_id) {
+                    *shown = percent;
+                }
+            };
+            let result = run_with_reports(&this, cx, work, on_percent).await;
+            this.update(cx, |this, cx| {
                 this.progress.remove(&id);
                 this.active_single = this.active_single.saturating_sub(1);
                 job.end(cx);
                 let failed_abort = t("dl.error.failed_abort");
                 match result {
-                    Err(panic) => push_toast_later(cx, Toast::error(failed_abort).details(panic.to_string())),
+                    Err(panic) => show_toast(cx, Toast::error(failed_abort).details(panic.to_string())),
                     Ok((outcome, updates)) => {
                         this.apply_genre_updates(updates);
                         match outcome {
                             Ok(local) => {
-                                push_toast_later(cx, Toast::success(t("songs.success.download_complete")));
+                                show_toast(cx, Toast::success(t("songs.success.download_complete")));
                                 this.record_installed(id, local, false, cx);
                             }
                             Err(SongFailure::Cancelled) => {}
-                            Err(SongFailure::UnsafePaths) => push_toast_later(cx, Toast::error(failed_abort)),
-                            Err(SongFailure::Failed(error)) => push_toast_later(
+                            Err(SongFailure::UnsafePaths) => show_toast(cx, Toast::error(failed_abort)),
+                            Err(SongFailure::Failed(error)) => show_toast(
                                 cx,
                                 Toast::error(format!("{failed_abort}<br>{}", describe(&error)))
                                     .details(error.to_string()),
@@ -1587,8 +1513,9 @@ impl SongsPage {
                     }
                 }
                 cx.notify();
-            },
-        )
+            })
+            .ok();
+        })
         .detach();
     }
 
@@ -1611,18 +1538,17 @@ impl SongsPage {
 
     fn download_pending(&mut self, pending: Vec<Arc<SoundtrackEntry>>, cx: &mut Context<Self>) {
         if self.scanning {
-            push_toast_later(cx, Toast::warning(t("songs.error.scanning")));
+            show_toast(cx, Toast::warning(t("songs.error.scanning")));
             return;
         }
-        if self.bulk_busy || self.song_busy() || pending.is_empty() {
+        if self.bulk.is_some() || self.song_busy() || pending.is_empty() {
             return;
         }
-        self.bulk_busy = true;
-        self.bulk_cancel_requested = false;
         let job = start_job(ActivityArea::Songs, None, false, cx);
-        self.bulk_job = Some(job.clone());
         let total = pending.len();
-        self.bulk_status = Some(BulkStatus {
+        self.bulk = Some(BulkRun {
+            job: job.clone(),
+            cancelling: false,
             done: 0,
             total,
             mb_left: pending.iter().map(|s| s.chart_size).sum(),
@@ -1640,56 +1566,46 @@ impl SongsPage {
         let (guard, jobs, _) = handles(cx);
         let remote = self.remote.clone();
         let job_id = job.id().to_string();
-        let (tx, rx) = runtime::progress_channel::<BulkMsg>();
-        runtime::drain_progress(cx, rx, |this, message, cx| match message {
-            BulkMsg::Percent(id, percent) => {
-                if this.bulk_busy {
-                    this.progress.insert(id, percent);
-                }
-            }
-            BulkMsg::Step(step) => {
-                this.progress.remove(&step.unique_id);
-                if let Some(local) = step.installed {
-                    this.record_installed(step.unique_id.clone(), local, true, cx);
-                }
-                if let Some(status) = this.bulk_status.as_mut().filter(|s| !s.finishing) {
-                    status.done = step.done;
-                    status.mb_left = step.mb_left;
-                }
-            }
-        })
-        .detach();
-        let step_tx = tx.clone();
-        runtime::spawn_on(
-            cx,
-            async move {
+        cx.spawn(async move |this, cx| {
+            let work = move |report: ReportFn<BulkMsg>| async move {
+                let on_step = report.clone();
                 hub_core::services::soundtrack::install_songs(
                     &guard,
                     &jobs,
                     Some(&job_id),
                     &remote,
                     items,
-                    Arc::new(move |id: &str, p| {
-                        tx.send(BulkMsg::Percent(id.to_string(), p)).ok();
-                    }),
-                    Arc::new(move |step| {
-                        step_tx.send(BulkMsg::Step(step)).ok();
-                    }),
+                    Arc::new(move |id: &str, percent| report(BulkMsg::Percent(id.to_string(), percent))),
+                    Arc::new(move |step| on_step(BulkMsg::Step(step))),
                 )
                 .await
-            },
-            move |this, result, cx| {
-                let report = result.unwrap_or_else(|panic| {
-                    log::error!("Bulk download failed: {panic}");
-                    BulkReport {
-                        total,
-                        ..BulkReport::default()
-                    }
-                });
-                this.bulk_done(report, job, cx);
-            },
-        )
+            };
+            let result = run_with_reports(&this, cx, work, Self::on_bulk_message).await;
+            let report = result.unwrap_or_else(|_| BulkReport {
+                total,
+                ..BulkReport::default()
+            });
+            this.update(cx, |this, cx| this.bulk_done(report, job, cx)).ok();
+        })
         .detach();
+    }
+
+    fn on_bulk_message(&mut self, message: BulkMsg, cx: &mut Context<Self>) {
+        match message {
+            BulkMsg::Percent(id, percent) => {
+                self.progress.insert(id, percent);
+            }
+            BulkMsg::Step(step) => {
+                self.progress.remove(&step.unique_id);
+                if let Some(local) = step.installed {
+                    self.record_installed(step.unique_id, local, true, cx);
+                }
+                if let Some(bulk) = &mut self.bulk {
+                    bulk.done = step.done;
+                    bulk.mb_left = step.mb_left;
+                }
+            }
+        }
     }
 
     fn bulk_done(&mut self, report: BulkReport, job: Job, cx: &mut Context<Self>) {
@@ -1697,9 +1613,9 @@ impl SongsPage {
         // bulk progress bars of songs cut off by a cancel
         self.progress.clear();
         let values = [
-            ("count", (report.done as f64).into()),
-            ("total", (report.total as f64).into()),
-            ("failed", (report.failed as f64).into()),
+            ("count", report.done.into()),
+            ("total", report.total.into()),
+            ("failed", report.failed.into()),
         ];
         let toast = if report.cancelled {
             Toast::warning(t_args("bulk.cancelled", &values))
@@ -1708,16 +1624,16 @@ impl SongsPage {
         } else {
             Toast::success(t_args("bulk.done", &values))
         };
-        push_toast_later(cx, toast);
+        show_toast(cx, toast);
 
         // box.def of arrived songs, own job
         let mut metadata_job = job.clone();
         if report.cancelled {
             job.end(cx);
             metadata_job = start_job(ActivityArea::Songs, None, false, cx);
-            self.bulk_job = Some(metadata_job.clone());
-            self.bulk_cancel_requested = false;
-            self.bulk_status = Some(BulkStatus {
+            self.bulk = Some(BulkRun {
+                job: metadata_job.clone(),
+                cancelling: false,
                 done: report.done,
                 total: report.total,
                 mb_left: 0.,
@@ -1750,17 +1666,15 @@ impl SongsPage {
                     let count = changed.len();
                     this.apply_genre_updates(changed);
                     if count > 0 {
-                        push_toast_later(
+                        show_toast(
                             cx,
-                            Toast::success(t_args("songs.metadata.updated", &[("count", (count as f64).into())])),
+                            Toast::success(t_args("songs.metadata.updated", &[("count", count.into())])),
                         );
                     }
                 }
                 metadata_job.end(cx);
                 job.end(cx);
-                this.bulk_job = None;
-                this.bulk_status = None;
-                this.bulk_busy = false;
+                this.bulk = None;
                 cx.notify();
             },
         )
@@ -1769,11 +1683,11 @@ impl SongsPage {
 
     /// Stops a bulk run; the header says it is cancelling until it stops.
     pub fn cancel_bulk(&mut self, cx: &mut Context<Self>) {
-        self.bulk_cancel_requested = true;
-        if let Some(job) = &self.bulk_job {
-            job.cancel();
+        if let Some(bulk) = &mut self.bulk {
+            bulk.cancelling = true;
+            bulk.job.cancel();
+            cx.notify();
         }
-        cx.notify();
     }
 
     // -- hall of fame
@@ -1832,8 +1746,9 @@ impl Render for SongsPage {
             .child(header)
             .child(
                 h_flex()
+                    .w_full()
                     .flex_1()
-                    .min_h(px(260.))
+                    .min_h_0()
                     .gap(px(10.))
                     .items_start()
                     .child(collections)
@@ -1852,21 +1767,12 @@ mod jacket_tests {
     use gpui_kit::{TestAppContext, WindowHandle, component::Root, test::TestWindowExt as _};
 
     use super::*;
-    use crate::test_support::{install_test_backend, open_window, wait_until};
+    use crate::test_support::{frame, install_test_backend, open_window, wait_until};
 
     const CHART: &str = "TITLE:Song\nWAVE:song.ogg\nCOURSE:Oni\nLEVEL:8\n#START\n#END\n";
 
-    fn frame(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
-        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
-            .unwrap();
-    }
-
     fn click(cx: &mut TestAppContext, handle: WindowHandle<Root>, id: &'static str) {
-        frame(cx, handle);
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.click(id, cx);
-        })
-        .unwrap();
+        frame(cx, handle, |window, cx| window.click(id, cx));
         cx.run_until_parked();
     }
 
@@ -1879,10 +1785,10 @@ mod jacket_tests {
     ) -> Arc<Image> {
         // the selection's media loads on render
         wait_until(cx, |cx| {
-            frame(cx, handle);
+            frame(cx, handle, |_, _| {});
             page.read_with(cx, |page, _| slot(page).is_some())
         });
-        frame(cx, handle);
+        frame(cx, handle, |_, _| {});
         let image = page.read_with(cx, |page, _| slot(page).unwrap());
         assert!(cx.update(|cx| image.is_asset_cached(cx)));
         image
@@ -1900,7 +1806,7 @@ mod jacket_tests {
         }
         std::fs::write(songs.join("Mine").join("default.png"), art::tests::picture(0)).unwrap();
         let (handle, page) = open_window(cx, |window, cx| cx.new(|cx| SongsPage::new(window, cx)));
-        wait_until(cx, |cx| page.read_with(cx, |page, _| !page.scanning()));
+        wait_until(cx, |cx| page.read_with(cx, |page, _| !page.scanning));
 
         click(cx, handle, "collection-open-Mine");
         let folder = shown(cx, handle, &page, |page| page.folder_jacket.clone());

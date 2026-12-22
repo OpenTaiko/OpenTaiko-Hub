@@ -1,21 +1,12 @@
-// Moving the Hub's data to another root folder, and repointing what refers to it: the
-// instance registry, and the song library path in each instance's Config.ini.
-//
-// Two moves use this. Dev builds moved their data out of target/debug (devdata.rs).
-// Linux and macOS used to keep it directly in the Documents folder under generic names
-// (Songs, tmp, logs, OpenTaiko), where an existing ~/Documents/Songs was silently taken
-// over as the library; they now use a folder of their own (see hub_root_dir).
+// moves Hub data out of Documents (Linux, macOS)
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use crate::guard::listed_paths;
 
-/// What a move of the Hub's data did: every step for the log, and for the app, which
-/// tells the user once, what moved and what could not be.
-#[derive(Default, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// What a move of the Hub's data did, for the log and for a message.
+#[derive(Default, Clone)]
 pub struct Report {
-    #[serde(skip)]
     pub lines: Vec<String>,
     /// The folder the data moved into.
     pub new_root: String,
@@ -96,37 +87,12 @@ pub(crate) fn rewrite_registries(registries: [&Path; 2], map: impl Fn(&str) -> O
     }
 }
 
-/// What follows `root` in `path`, separator included, when `path` is inside `root`.
-/// Case-insensitive: the frontend may have written the same folder with other casing.
-#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
-pub(crate) fn strip_root<'a>(path: &'a str, root: &str) -> Option<&'a str> {
-    let head = path.get(..root.len())?;
-    let rest = &path[root.len()..];
-    (head.eq_ignore_ascii_case(root) && (rest.is_empty() || rest.starts_with(['\\', '/']))).then_some(rest)
-}
-
-#[cfg_attr(any(debug_assertions, target_os = "windows"), allow(dead_code))]
 fn registered_paths(registry: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(registry) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
-    };
-    json.get("instances")
-        .and_then(|l| l.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|i| i.get("path")?.as_str())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+    listed_paths(registry, "instances").unwrap_or_default()
 }
 
 /// True when a .tja sits within a few levels: an OpenTaiko library, not some other
 /// folder that happens to be called Songs.
-#[cfg_attr(any(debug_assertions, target_os = "windows"), allow(dead_code))]
 fn holds_charts(dir: &Path, depth: u32) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
@@ -141,17 +107,13 @@ fn holds_charts(dir: &Path, depth: u32) -> bool {
     })
 }
 
-#[cfg_attr(any(debug_assertions, target_os = "windows"), allow(dead_code))]
 fn is_instance_name(name: &str) -> bool {
     name == "OpenTaiko" || name.starts_with("OpenTaiko-")
 }
 
-/// An instance folder the Hub made: named with a UUID by `create_instance_dir`, or
-/// holding the version.json the Hub writes after an install (with the system it was built
-/// for). The old Hub also adopted a ~/Documents/OpenTaiko it had not made, such as a clone
-/// of the game repository or the official installer's folder, whose shortcuts and scripts
-/// name that place; neither carries these marks.
-#[cfg_attr(any(debug_assertions, target_os = "windows"), allow(dead_code))]
+/// An instance folder the Hub made: named with a UUID, or holding its version.json with a
+/// "build".
+// a clone of the game or the official installer's folder can be registered too, and stays
 fn is_hub_instance(dir: &Path, name: &str) -> bool {
     if name.strip_prefix("OpenTaiko-").is_some_and(crate::guard::is_uuid) {
         return true;
@@ -163,16 +125,12 @@ fn is_hub_instance(dir: &Path, name: &str) -> bool {
 }
 
 /// Files a file manager or the system leaves in any folder.
-#[cfg_attr(any(debug_assertions, target_os = "windows"), allow(dead_code))]
 fn is_system_file(name: &str) -> bool {
     matches!(name, ".DS_Store" | "desktop.ini" | "Thumbs.db" | ".directory") || name.starts_with("._")
 }
 
-/// A Songs folder the Hub filled: charts within a few levels, and at the top only genre
-/// folders, each holding a box.def or charts. A folder of the user's own that a chart
-/// was dropped into also has their music, albums or other files at the top, and stays
-/// where it is.
-#[cfg_attr(any(debug_assertions, target_os = "windows"), allow(dead_code))]
+/// A Songs folder the Hub filled: charts within a few levels, and only genre folders at the
+/// top. The user's own music folder has other files there, and stays.
 fn is_hub_library(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
@@ -188,13 +146,8 @@ fn is_hub_library(dir: &Path) -> bool {
         })
 }
 
-/// Moves what an older Hub kept directly in `old_root` (Documents on Linux and macOS)
-/// into `new_root`. Only what is certainly the Hub's moves (see `is_hub_instance`,
-/// `is_hub_library`), and only where the Hub has run, which the registry shows; plus Hub
-/// 0.1's game folder and the Hub's own log files. Nothing is moved twice: a destination
-/// that exists is left alone. Only Linux and macOS release builds call it, hence the
-/// dead-code allowances here for every other build.
-#[cfg_attr(any(debug_assertions, target_os = "windows"), allow(dead_code))]
+/// Moves what Hub 0.2 kept directly in `old_root` (Documents) into `new_root`: only what is
+/// certainly the Hub's, and never over a destination that exists.
 pub fn migrate_documents_layout(old_root: &Path, new_root: &Path, registry: &Path, roots: &Path) -> Report {
     let mut report = Report::new(new_root);
     if crate::migrate::is_same_dir(old_root, new_root) {
@@ -209,9 +162,7 @@ pub fn migrate_documents_layout(old_root: &Path, new_root: &Path, registry: &Pat
     // Instances a previous start moved, but stopped before updating the lists
     let mut moved_before: Vec<(PathBuf, PathBuf)> = Vec::new();
 
-    // Hub 0.1 kept its single game folder at <root>/OpenTaiko and kept no registry; the
-    // version.json it wrote there tells it apart from a clone of the game repository.
-    // Moved, it is then adopted as an instance from its new place, as before.
+    // Hub 0.1: one game folder, no registry; its version.json tells it from a clone
     let legacy = old_root.join("OpenTaiko");
     if legacy.join("version.json").is_file() {
         plan(legacy, new_root.join("OpenTaiko"));
@@ -286,9 +237,7 @@ pub fn migrate_documents_layout(old_root: &Path, new_root: &Path, registry: &Pat
         rewrite_registries([registry, roots], renamed, &mut report);
     }
 
-    // Each instance's Config.ini named the old library folder. Also once the library is
-    // gone from its old place without this having been done (a start that stopped
-    // midway): an instance that no longer names it is left as it is.
+    // also after a start that stopped before this step
     if moved.iter().any(|(from, _)| from == &old_songs) || (!old_songs.exists() && new_songs.is_dir()) {
         for instance in registered_paths(registry) {
             match crate::configini::repoint_songs_entry(&instance, &old_songs, &new_songs) {
@@ -313,7 +262,6 @@ pub fn migrate_documents_layout(old_root: &Path, new_root: &Path, registry: &Pat
 
 /// The Hub's log files, from the logs folder it kept in Documents. The folder goes too
 /// once nothing else is left in it.
-#[cfg_attr(any(debug_assertions, target_os = "windows"), allow(dead_code))]
 fn move_hub_logs(old: &Path, new: &Path, report: &mut Report) {
     let Ok(entries) = std::fs::read_dir(old) else { return };
     for entry in entries.flatten() {
@@ -458,7 +406,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let docs = tmp.path().join("Documents");
         let hub = docs.join("OpenTaiko Hub");
-        // A clone of the game the old Hub adopted, and the official installer's folder
+        // a clone of the game, and the official installer's folder
         fs::create_dir_all(docs.join("OpenTaiko/.git")).unwrap();
         fs::create_dir_all(docs.join("OpenTaiko-installed")).unwrap();
         fs::write(docs.join("OpenTaiko-installed/start_opentaiko.sh"), "").unwrap();
@@ -564,17 +512,5 @@ mod tests {
         fs::write(docs.join("logs/mine.txt"), "").unwrap();
         migrate_documents_layout(&docs, &hub, &absent, &absent);
         assert!(docs.join("logs/mine.txt").is_file());
-    }
-
-    #[test]
-    fn a_path_is_inside_a_root_only_at_a_separator() {
-        assert_eq!(
-            strip_root("C:\\x\\debug\\OpenTaiko", "C:\\x\\debug"),
-            Some("\\OpenTaiko")
-        );
-        assert_eq!(strip_root("c:\\X\\DEBUG\\Songs", "C:\\x\\debug"), Some("\\Songs"));
-        assert_eq!(strip_root("C:\\x\\debug", "C:\\x\\debug"), Some(""));
-        assert_eq!(strip_root("C:\\x\\debugger\\a", "C:\\x\\debug"), None);
-        assert_eq!(strip_root("C:\\y", "C:\\x\\debug"), None);
     }
 }

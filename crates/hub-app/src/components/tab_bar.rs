@@ -1,16 +1,15 @@
-//! Tab strip (`.tab-bar` in the old stylesheet).
+//! Tab strip.
 
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Div, InteractiveElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    App, Div, InteractiveElement as _, ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window,
     component::{Icon, h_flex, v_flex},
     prelude::FluentBuilder as _,
     px,
 };
 
-use crate::theme::HubThemeExt as _;
+use crate::{components::pressable, theme::HubThemeExt as _};
 
 /// One tab; `value` is what the bar reports when it is picked.
 #[derive(Clone)]
@@ -50,14 +49,13 @@ pub fn tab_bar(
             let active = item.value == selected;
             let value = item.value;
             let on_select = on_select.clone();
-            v_flex()
+            let tab = v_flex()
                 .id(SharedString::from(format!("{id}-{value}")))
                 .items_center()
                 .gap_1()
                 .px_4()
                 .py_2()
                 .line_height(px(24.))
-                .cursor_pointer()
                 .map(|tab| {
                     if active {
                         tab.bg(active_bg).text_color(active_text)
@@ -66,8 +64,7 @@ pub fn tab_bar(
                     }
                 })
                 .child(item.icon.size(px(16.)))
-                .child(item.label)
-                .on_click(move |_, window, cx| on_select(value, window, cx))
-                .test_support()
+                .child(item.label);
+            pressable(tab, move |_, window, cx| on_select(value, window, cx), cx).test_support()
         }))
 }

@@ -1,13 +1,10 @@
-//! Error texts for toasts (old `errors.ts`).
+//! Error texts for toasts.
 
 use hub_core::Error;
 
-use crate::{
-    components::Toast,
-    i18n::{Arg, t_args},
-};
+use crate::{components::Toast, i18n::t_args};
 
-/// A plain explanation when the cause is known, else the raw text (`DescribeError`).
+/// A plain explanation when the cause is known, else the raw text.
 pub fn describe(error: &Error) -> String {
     match error.cause_key() {
         Some(key) => hub_i18n::t(key),
@@ -17,14 +14,7 @@ pub fn describe(error: &Error) -> String {
 
 /// Error toast for `key` with `{error}` filled in, copying the raw text.
 pub fn error_toast(key: &str, error: &Error) -> Toast {
-    error_toast_with(key, error, &[])
-}
-
-/// [`error_toast`] with more placeholders.
-pub fn error_toast_with(key: &str, error: &Error, args: &[(&str, Arg)]) -> Toast {
-    let mut all: Vec<(&str, Arg)> = vec![("error", describe(error).into())];
-    all.extend(args.iter().cloned());
-    Toast::error(t_args(key, &all)).details(error.to_string())
+    Toast::error(t_args(key, &[("error", describe(error).into())])).details(error.to_string())
 }
 
 #[cfg(test)]

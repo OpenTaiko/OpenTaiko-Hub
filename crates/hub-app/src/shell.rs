@@ -1,18 +1,22 @@
 //! Main view: navigation rail on the left, the selected page on the right.
 
 use gpui_kit::{
-    AnyElement, AnyView, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window,
     assets::IconName,
-    component::{Icon, Sizable as _, h_flex, scroll::ScrollableElement as _, tooltip::Tooltip, v_flex},
+    component::{Icon, h_flex, scroll::ScrollableElement as _, v_flex},
     div,
     prelude::*,
-    px,
+    px, relative,
 };
 
 use crate::{
     activity::{ActivityArea, ActivityState},
-    components::{hub_version::HubVersionCheck, instance_bar::InstanceBar, title_bar::title_bar},
+    background::page_background,
+    components::{
+        hub_version::HubVersionCheck, instance_bar::InstanceBar, pressable, spinner, tip, title_bar::title_bar,
+    },
     i18n::{LocaleFonts as _, t},
     instances::InstanceStore,
     pages::{
@@ -24,13 +28,13 @@ use crate::{
         themes::ThemesPage,
         tools::ToolsPage,
     },
-    theme::{HubThemeExt as _, page_background},
+    theme::HubThemeExt as _,
 };
 
 /// Source code link of the GitHub tile.
-pub const REPOSITORY_URL: &str = "https://github.com/OpenTaiko/OpenTaiko-Hub";
+const REPOSITORY_URL: &str = "https://github.com/OpenTaiko/OpenTaiko-Hub";
 
-/// Rail tiles; the tile element id is `nav-{name}`.
+/// Rail tiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tile {
     Home,
@@ -42,55 +46,30 @@ pub enum Tile {
     Themes,
 }
 
+const MAIN_TILES: [Tile; 4] = [Tile::Home, Tile::Songs, Tile::Tools, Tile::Secrets];
+const TRAIL_TILES: [Tile; 3] = [Tile::Information, Tile::Links, Tile::Themes];
+
 impl Tile {
-    pub const MAIN: [Tile; 4] = [Tile::Home, Tile::Songs, Tile::Tools, Tile::Secrets];
-    pub const TRAIL: [Tile; 3] = [Tile::Information, Tile::Links, Tile::Themes];
-
-    pub fn name(self) -> &'static str {
+    /// Element name (`nav-{name}`), icon, label and tooltip keys.
+    fn look(self) -> (&'static str, IconName, &'static str, &'static str) {
         match self {
-            Tile::Home => "home",
-            Tile::Songs => "songs",
-            Tile::Tools => "tools",
-            Tile::Secrets => "secrets",
-            Tile::Information => "information",
-            Tile::Links => "links",
-            Tile::Themes => "themes",
-        }
-    }
-
-    fn icon(self) -> IconName {
-        match self {
-            Tile::Home => IconName::House,
-            Tile::Songs => IconName::Music,
-            Tile::Tools => IconName::Wrench,
-            Tile::Secrets => IconName::CircleQuestionMark,
-            Tile::Information => IconName::FileText,
-            Tile::Links => IconName::Globe,
-            Tile::Themes => IconName::Settings,
-        }
-    }
-
-    fn label_key(self) -> &'static str {
-        match self {
-            Tile::Home => "nav.home",
-            Tile::Songs => "nav.songlist",
-            Tile::Tools => "nav.tools",
-            Tile::Secrets => "nav.secrets",
-            Tile::Information => "nav.information",
-            Tile::Links => "nav.links",
-            Tile::Themes => "nav.themes",
-        }
-    }
-
-    fn tooltip_key(self) -> &'static str {
-        match self {
-            Tile::Home => "nav.tooltip.home",
-            Tile::Songs => "nav.tooltip.songlist",
-            Tile::Tools => "nav.tooltip.tools",
-            Tile::Secrets => "nav.tooltip.secrets",
-            Tile::Information => "nav.tooltip.information",
-            Tile::Links => "nav.tooltip.links",
-            Tile::Themes => "nav.tooltip.themes",
+            Tile::Home => ("home", IconName::House, "nav.home", "nav.tooltip.home"),
+            Tile::Songs => ("songs", IconName::Music, "nav.songlist", "nav.tooltip.songlist"),
+            Tile::Tools => ("tools", IconName::Wrench, "nav.tools", "nav.tooltip.tools"),
+            Tile::Secrets => (
+                "secrets",
+                IconName::CircleQuestionMark,
+                "nav.secrets",
+                "nav.tooltip.secrets",
+            ),
+            Tile::Information => (
+                "information",
+                IconName::FileText,
+                "nav.information",
+                "nav.tooltip.information",
+            ),
+            Tile::Links => ("links", IconName::Globe, "nav.links", "nav.tooltip.links"),
+            Tile::Themes => ("themes", IconName::Settings, "nav.themes", "nav.tooltip.themes"),
         }
     }
 
@@ -104,18 +83,14 @@ impl Tile {
     }
 }
 
-/// The window's root view.
 pub struct Shell {
     tile: Tile,
-    /// Home and Songs wait for the instance list (`instancesReady`).
-    ready: bool,
     instance_bar: Entity<InstanceBar>,
-    /// Created once instances are loaded, then kept for the whole run.
+    /// Created once the instance list is read, then kept for the whole run.
     home: Option<Entity<HomePage>>,
-    /// The update check shown over Home; created with it.
+    /// The update check, under the overview; created with it.
     hub_version: Option<Entity<HubVersionCheck>>,
-    songs_opened: bool,
-    /// Created the first time Songs opens, then kept so its downloads go on.
+    /// Created the first time Songs shows, then kept so its downloads go on.
     songs: Option<Entity<SongsPage>>,
     /// The other pages, created when shown and dropped when left.
     transient: Option<(Tile, AnyView)>,
@@ -124,76 +99,62 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut subscriptions = Vec::new();
-        if let Some(store) = InstanceStore::try_global(cx) {
-            subscriptions.push(cx.observe_in(&store, window, |this, _, window, cx| this.sync_ready(window, cx)));
-        }
-        // decoration changes arrive as appearance changes
-        subscriptions.push(cx.observe_window_appearance(window, |_, _, cx| cx.notify()));
+        let store = InstanceStore::global(cx);
         let mut shell = Self {
             tile: Tile::Home,
-            ready: false,
             instance_bar: cx.new(|cx| InstanceBar::new(window, cx)),
             home: None,
             hub_version: None,
-            songs_opened: false,
             songs: None,
             transient: None,
-            _subscriptions: subscriptions,
+            _subscriptions: vec![
+                cx.observe_in(&store, window, |this, _, window, cx| this.sync_ready(window, cx)),
+                // decoration changes arrive as appearance changes
+                cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            ],
         };
         shell.sync_ready(window, cx);
         shell
     }
 
-    /// Creates Home (and Songs when opened) once the instance list is read.
+    /// Creates Home (and Songs when shown) once the instance list is read.
     fn sync_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // no store (no backend): nothing to wait for
-        let ready = InstanceStore::try_global(cx).is_none_or(|store| store.read(cx).ready());
-        if !ready || self.ready {
+        if self.home.is_some() || !InstanceStore::global(cx).read(cx).ready() {
             return;
         }
-        self.ready = true;
         let home = cx.new(|cx| HomePage::new(window, cx));
         // sub-tab switches show or hide the update cards
         self._subscriptions.push(cx.observe(&home, |_, _, cx| cx.notify()));
         self.home = Some(home);
         self.hub_version = Some(cx.new(|cx| HubVersionCheck::new(window, cx)));
-        if self.songs_opened && self.songs.is_none() {
-            self.songs = Some(cx.new(|cx| SongsPage::new(window, cx)));
-        }
+        self.open_songs(window, cx);
         cx.notify();
     }
 
-    pub fn tile(&self) -> Tile {
-        self.tile
+    fn open_songs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tile == Tile::Songs && self.home.is_some() && self.songs.is_none() {
+            self.songs = Some(cx.new(|cx| SongsPage::new(window, cx)));
+        }
     }
 
-    /// Home, once instances are loaded.
+    #[cfg(test)]
     pub fn home(&self) -> Option<&Entity<HomePage>> {
         self.home.as_ref()
     }
 
-    pub fn instance_bar(&self) -> &Entity<InstanceBar> {
-        &self.instance_bar
-    }
-
+    #[cfg(test)]
     pub fn hub_version(&self) -> Option<&Entity<HubVersionCheck>> {
         self.hub_version.as_ref()
     }
 
+    #[cfg(test)]
     pub fn songs(&self) -> Option<&Entity<SongsPage>> {
         self.songs.as_ref()
     }
 
-    /// Shows the page of a tile.
     pub fn select(&mut self, tile: Tile, window: &mut Window, cx: &mut Context<Self>) {
         self.tile = tile;
-        if tile == Tile::Songs {
-            self.songs_opened = true;
-        }
-        if self.songs_opened && self.ready && self.songs.is_none() {
-            self.songs = Some(cx.new(|cx| SongsPage::new(window, cx)));
-        }
+        self.open_songs(window, cx);
         let keep = matches!(&self.transient, Some((shown, _)) if *shown == tile);
         if !keep {
             self.transient = match tile {
@@ -211,21 +172,15 @@ impl Shell {
 
     fn rail_tile(&self, tile: Tile, cx: &mut Context<Self>) -> AnyElement {
         let hub = cx.hub_theme();
+        let (name, icon, label, tooltip) = tile.look();
         let active = self.tile == tile;
         let busy = tile.area().is_some_and(|area| ActivityState::global(cx).is_busy(area));
         let (active_bg, active_text, hover) = (hub.active_bg(), hub.active_text(), hub.hover_tint());
-        let tooltip = t(tile.tooltip_key());
-        v_flex()
-            .id(SharedString::from(format!("nav-{}", tile.name())))
-            .w_full()
-            .h(px(80.))
-            .min_h(px(56.))
-            .flex_shrink(1.)
-            .items_center()
-            .justify_center()
+        let color = if active { active_text } else { hub.text() };
+        let select = cx.listener(move |this, _: &ClickEvent, window, cx| this.select(tile, window, cx));
+        rail_button(format!("nav-{name}"), tooltip, select, cx)
             .gap_1()
             .py_1()
-            .cursor_pointer()
             .map(|this| {
                 if active {
                     this.bg(active_bg).text_color(active_text)
@@ -236,19 +191,15 @@ impl Shell {
             .child(
                 div()
                     .relative()
-                    .child(Icon::new(tile.icon()).size(px(20.)))
+                    .child(Icon::new(icon).size(px(20.)))
                     .when(busy, |this| {
                         this.child(
                             div()
-                                .id(SharedString::from(format!("nav-busy-{}", tile.name())))
+                                .id(SharedString::from(format!("nav-busy-{name}")))
                                 .absolute()
                                 .top(px(-6.))
                                 .right(px(-14.))
-                                .child(
-                                    gpui_kit::component::spinner::Spinner::new()
-                                        .icon(IconName::LoaderCircle)
-                                        .with_size(px(11.)),
-                                )
+                                .child(spinner(px(11.), color, cx))
                                 .test_support(),
                         )
                     }),
@@ -261,31 +212,18 @@ impl Shell {
                     .line_height(px(16.))
                     .font_weight(gpui_kit::FontWeight::BOLD)
                     .text_center()
-                    .child(t(tile.label_key())),
+                    .child(t(label)),
             )
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, window, cx| this.select(tile, window, cx)))
             .test_support()
             .into_any_element()
     }
 
     fn github_tile(&self, cx: &mut Context<Self>) -> AnyElement {
         let hover = cx.hub_theme().hover_tint();
-        let tooltip = t("nav.tooltip.github");
-        div()
-            .id("nav-github")
-            .w_full()
-            .h(px(80.))
-            .min_h(px(56.))
-            .flex_shrink(1.)
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
+        let open = |_: &ClickEvent, _: &mut Window, cx: &mut App| crate::browser::open_url(REPOSITORY_URL, cx);
+        rail_button("nav-github", "nav.tooltip.github", open, cx)
             .hover(move |s| s.bg(hover))
             .child(Icon::new(IconName::Github).size(px(24.)))
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .on_click(|_, _, cx| crate::browser::open_url(REPOSITORY_URL, cx))
             .test_support()
             .into_any_element()
     }
@@ -293,11 +231,11 @@ impl Shell {
     fn rail(&self, cx: &mut Context<Self>) -> AnyElement {
         let bg = cx.hub_theme().card_bg();
         let mut main = Vec::new();
-        for tile in Tile::MAIN {
+        for tile in MAIN_TILES {
             main.push(self.rail_tile(tile, cx));
         }
         let mut trail = Vec::new();
-        for tile in Tile::TRAIL {
+        for tile in TRAIL_TILES {
             trail.push(self.rail_tile(tile, cx));
         }
         v_flex()
@@ -320,42 +258,72 @@ impl Shell {
             .into_any_element()
     }
 
-    fn page(&self) -> AnyElement {
+    /// Pages that take the height left and scroll inside; the shell scrolls the others.
+    fn fills_height(&self, cx: &App) -> bool {
         match self.tile {
-            // Home and its bar render once instances are loaded
-            Tile::Home => match &self.home {
-                Some(home) => v_flex()
+            Tile::Songs | Tile::Information => true,
+            Tile::Home => self
+                .home
+                .as_ref()
+                .is_some_and(|home| home.read(cx).tab().fills_height()),
+            _ => false,
+        }
+    }
+
+    fn page(&self, cx: &App) -> Option<AnyElement> {
+        match self.tile {
+            Tile::Home => self.home.clone().map(|home| {
+                v_flex()
                     .size_full()
                     .gap_4()
                     .child(self.instance_bar.clone())
                     .child(home.clone())
-                    .into_any_element(),
-                None => div().into_any_element(),
-            },
-            Tile::Songs => match &self.songs {
-                Some(songs) => div().size_full().child(songs.clone()).into_any_element(),
-                None => div().into_any_element(),
-            },
-            _ => match &self.transient {
-                Some((_, view)) => view.clone().into_any_element(),
-                None => div().into_any_element(),
-            },
+                    // update cards: overview only
+                    .when(home.read(cx).tab() == HomeTab::Overview, |page| {
+                        page.children(self.hub_version.clone())
+                    })
+                    .into_any_element()
+            }),
+            Tile::Songs => self
+                .songs
+                .clone()
+                .map(|songs| div().size_full().child(songs).into_any_element()),
+            _ => self.transient.as_ref().map(|(_, view)| view.clone().into_any_element()),
         }
     }
+}
+
+/// Box of a rail tile.
+fn rail_button(
+    id: impl Into<SharedString>,
+    tooltip_key: &str,
+    on_press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let tile = v_flex()
+        .id(id.into())
+        .w_full()
+        .h(px(80.))
+        .min_h(px(56.))
+        .flex_shrink(1.)
+        .items_center()
+        .justify_center()
+        .tooltip(tip(t(tooltip_key)));
+    pressable(tile, on_press, cx)
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = cx.hub_theme();
-        let background = page_background(hub, window.viewport_size());
+        let background = page_background(hub, window.scale_factor());
         let (font, text) = (hub.font_base(), hub.text());
         let rail = self.rail(cx);
-        // update cards: home overview only
-        let overview = self.tile == Tile::Home
-            && self
-                .home
-                .as_ref()
-                .is_some_and(|home| home.read(cx).tab() == HomeTab::Overview);
+        let main = div().id("main").flex_1().h_full().min_w_0().p_4();
+        let main = if self.fills_height(cx) {
+            main.overflow_hidden().children(self.page(cx)).into_any_element()
+        } else {
+            main.overflow_y_scrollbar().children(self.page(cx)).into_any_element()
+        };
         let body = div()
             .id("shell-body")
             .relative()
@@ -363,26 +331,13 @@ impl Render for Shell {
             .min_h_0()
             .w_full()
             .child(background)
-            .child(
-                h_flex().absolute().top_0().left_0().size_full().child(rail).child(
-                    div()
-                        .id("main")
-                        .flex_1()
-                        .h_full()
-                        .min_w_0()
-                        .p_4()
-                        .overflow_y_scrollbar()
-                        .child(self.page()),
-                ),
-            )
-            .when(overview, |this| {
-                this.when_some(self.hub_version.clone(), |this, check| this.child(check))
-            });
+            .child(h_flex().absolute().top_0().left_0().size_full().child(rail).child(main));
         v_flex()
             .id("shell")
             .size_full()
             .font_family(font)
             .locale_fonts()
+            .line_height(relative(1.5))
             .text_color(text)
             .children(title_bar(window))
             .child(body)
@@ -392,6 +347,7 @@ impl Render for Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{self, frame};
     use crate::{
         activity::{ActivityArea, start_job},
         pages::home::{HomeTab, HomeTabs},
@@ -400,41 +356,38 @@ mod tests {
     use gpui_kit::{TestAppContext, WindowHandle, component::Root, test::TestWindowExt as _};
 
     fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Shell>) {
-        crate::test_support::open_window(cx, |window, cx| cx.new(|cx| Shell::new(window, cx)))
+        test_support::open_window(cx, |window, cx| cx.new(|cx| Shell::new(window, cx)))
     }
 
     #[gpui::test]
     fn switching_theme_and_mode_redraws_the_shell(cx: &mut TestAppContext) {
         let (handle, _) = open(cx);
-        let mut def = crate::theme::fallback_def();
+        let mut def = crate::theme::theme_def("legacy");
         def.id = "test";
         def.radius_base = 0.;
         cx.update(|cx| crate::theme::apply(def.clone(), true, cx));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.find("page-home").visible());
-        })
-        .unwrap();
+        });
         cx.update(|cx| {
             use gpui_kit::component::{ActiveTheme as _, Theme};
             let hub = cx.hub_theme();
             assert_eq!(hub.id(), "test");
             assert!(hub.is_dark());
             assert!(Theme::global(cx).is_dark());
-            assert_eq!(cx.theme().sidebar, hub.card_bg());
+            assert_eq!(cx.theme().background, hub.card_bg());
             assert_eq!(cx.theme().radius, px(0.));
 
             crate::theme::apply(def, false, cx);
             assert!(!Theme::global(cx).is_dark());
-            assert_eq!(cx.theme().sidebar, cx.hub_theme().card_bg());
+            assert_eq!(cx.theme().background, cx.hub_theme().card_bg());
         });
     }
 
     #[gpui::test]
     fn tiles_switch_pages(cx: &mut TestAppContext) {
         let (handle, shell) = open(cx);
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             assert!(window.find("page-home").visible());
             assert!(window.find("instance-bar").visible());
             assert!(window.try_find("page-songs").is_none());
@@ -457,11 +410,10 @@ mod tests {
 
             window.click("nav-home", cx);
             assert!(window.find("page-home").visible());
-        })
-        .unwrap();
+        });
 
         shell.read_with(cx, |shell, _| {
-            assert_eq!(shell.tile(), Tile::Home);
+            assert_eq!(shell.tile, Tile::Home);
             // songs stays alive, the transient page is gone
             assert!(shell.songs().is_some());
             assert!(shell.transient.is_none());
@@ -476,8 +428,7 @@ mod tests {
         home.read_with(cx, |home, _| assert_eq!(home.available(), HomeTabs::NONE));
         attach_game(cx);
         wait_until_all_tabs(cx, &home);
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             assert!(window.find("page-overview").visible());
             assert!(window.find("hub-version").visible());
 
@@ -498,8 +449,7 @@ mod tests {
             window.click("home-tab-0", cx);
             assert!(window.find("page-overview").visible());
             assert!(window.find("hub-version").visible());
-        })
-        .unwrap();
+        });
 
         home.read_with(cx, |home, _| {
             assert_eq!(home.tab(), HomeTab::Overview);
@@ -536,53 +486,37 @@ mod tests {
     #[gpui::test]
     fn home_waits_for_the_instance_list(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            crate::test_support::install_test_backend(cx);
+            test_support::install_test_backend(cx);
             crate::app::init(cx);
         });
         let handle = cx.open_window(gpui_kit::size(px(1200.), px(700.)), |window, cx| {
             let shell = cx.new(|cx| Shell::new(window, cx));
             Root::new(shell, window, cx)
         });
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.try_find("page-home").is_none());
             assert!(window.try_find("instance-bar").is_none());
-        })
-        .unwrap();
+        });
         let store = cx.update(|cx| InstanceStore::global(cx));
         store.update(cx, |store, cx| {
             store.load_blocking();
             cx.notify();
         });
         cx.run_until_parked();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.find("page-home").visible());
             assert!(window.find("instance-bar").visible());
             assert!(window.find("hub-version-number").visible());
-        })
-        .unwrap();
+        });
     }
 
-    /// Attaches a game folder with a 0.6.1 build and reads its version.
     fn attach_game(cx: &mut TestAppContext) {
-        use crate::test_support::await_in;
-        let base = cx.update(|cx| {
-            let paths = &crate::state::backend(cx).paths;
-            paths.hub_root.clone().unwrap().parent().unwrap().to_path_buf()
-        });
-        let game = base.join("Game");
-        std::fs::create_dir_all(&game).unwrap();
-        std::fs::write(game.join("version.json"), r#"{"version":"0.6.1.2"}"#).unwrap();
-        let store = cx.update(|cx| InstanceStore::global(cx));
-        let attach = store.update(cx, |s, cx| s.attach(game, None, cx));
-        let instance = await_in(cx, attach).unwrap();
-        let read = store.update(cx, |s, cx| s.refresh_version(&instance.id, cx));
-        await_in(cx, read);
+        let dir = test_support::base_dir(cx).join("Game");
+        test_support::attach_game(cx, &dir, Some("0.6.1.2"));
     }
 
     fn wait_until_all_tabs(cx: &mut TestAppContext, home: &Entity<HomePage>) {
-        crate::test_support::wait_until(cx, |cx| home.read_with(cx, |home, _| home.available() == HomeTabs::ALL));
+        test_support::wait_until(cx, |cx| home.read_with(cx, |home, _| home.available() == HomeTabs::ALL));
     }
 
     #[gpui::test]
@@ -624,12 +558,10 @@ mod tests {
         use gpui_kit::{Decorations, Tiling, size};
         let (handle, _) = open(cx);
         cx.simulate_window_resize(handle.into(), size(px(1130.), px(648.)));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             // native frame
             assert!(window.try_find("title-bar").is_none());
-        })
-        .unwrap();
+        });
 
         cx.simulate_window_decorations_change(
             handle.into(),
@@ -638,8 +570,7 @@ mod tests {
             },
         );
         cx.run_until_parked();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             let bar = window.find("title-bar").bounds();
             assert!(window.find("nav-home").visible());
             assert!(window.find("nav-tools").bounds().top() >= bar.bottom());
@@ -647,33 +578,26 @@ mod tests {
             let github = window.find("nav-github").bounds();
             assert!(github.bottom() <= window.viewport_size().height, "{github:?}");
             assert!(window.find("page-home").visible());
-        })
-        .unwrap();
+        });
 
         cx.simulate_window_decorations_change(handle.into(), Decorations::Server);
         cx.run_until_parked();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.try_find("title-bar").is_none());
-        })
-        .unwrap();
+        });
     }
 
     #[gpui::test]
     fn busy_areas_show_a_spinner(cx: &mut TestAppContext) {
         let (handle, _) = open(cx);
         let job = cx.update(|cx| start_job(ActivityArea::Songs, None, false, cx));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.find("nav-busy-songs").visible());
             assert!(window.try_find("nav-busy-home").is_none());
-        })
-        .unwrap();
+        });
         cx.update(|cx| job.end(cx));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.try_find("nav-busy-songs").is_none());
-        })
-        .unwrap();
+        });
     }
 }

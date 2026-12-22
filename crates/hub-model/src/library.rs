@@ -7,12 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-pub use crate::format::format_size;
 use crate::types::{Course, Levels, LocalSong, ScannedGenre, ScannedSong, SoundtrackEntry, TowerSide};
-
-/// The five courses a normal chart has, in the order the game lists them.
-pub const MAIN_COURSES: [Course; 5] = Course::MAIN;
-pub const ALL_COURSES: [Course; 7] = Course::ALL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryStatus {
@@ -31,13 +26,14 @@ pub enum Scope {
 }
 
 /// What a folder's sort prefix says the collection is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CollectionKind {
     Chapter,
     Dojo,
     Collab,
     Event,
     Extra,
+    #[default]
     Plain,
 }
 
@@ -68,13 +64,12 @@ pub struct LibraryEntry {
     pub download_mb: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LibraryFolder {
+    /// Name on disk.
     pub name: String,
     /// box.def title when there is one, else the folder name with its sort prefix cut.
     pub label: String,
-    /// The raw on-disk name.
-    pub raw_name: String,
     pub kind: CollectionKind,
     pub rel_path: String,
     pub children: BTreeMap<String, LibraryFolder>,
@@ -112,7 +107,6 @@ impl LibraryFolder {
         LibraryFolder {
             name: self.name.clone(),
             label: self.label.clone(),
-            raw_name: self.raw_name.clone(),
             kind: self.kind,
             rel_path: self.rel_path.clone(),
             children: BTreeMap::new(),
@@ -213,22 +207,9 @@ fn make_folder(name: &str, rel_path: &str) -> LibraryFolder {
     LibraryFolder {
         name: name.to_string(),
         label: strip_color_tags(&label),
-        raw_name: name.to_string(),
         kind,
         rel_path: rel_path.to_string(),
-        children: BTreeMap::new(),
-        entries: Vec::new(),
-        installed_count: 0,
-        total_count: 0,
-        outdated_count: 0,
-        pending_mb: 0.0,
-        pending_count: 0,
-        exists_locally: false,
-        on_disk: false,
-        official: false,
-        special: None,
-        can_add_folder: false,
-        can_add_charts: false,
+        ..LibraryFolder::default()
     }
 }
 
@@ -553,7 +534,7 @@ pub fn view_of(
 ) -> Option<LibraryFolder> {
     let term = needle.trim().to_lowercase();
     let folder_matches =
-        !term.is_empty() && (node.label.to_lowercase().contains(&term) || node.raw_name.to_lowercase().contains(&term));
+        !term.is_empty() && (node.label.to_lowercase().contains(&term) || node.name.to_lowercase().contains(&term));
 
     let entries: Vec<LibraryEntry> = node
         .entries
@@ -751,7 +732,7 @@ mod tests {
         let root = build(&[], &[genre("01 Chapter", Some("<c.#fff>Fancy</c>"))], &catalog);
         let folder = &root.children["01 Chapter"];
         assert_eq!(folder.label, "Fancy");
-        assert_eq!(folder.raw_name, "01 Chapter");
+        assert_eq!(folder.name, "01 Chapter");
         assert_eq!(folder.kind, CollectionKind::Chapter);
         assert!(folder.on_disk && folder.official);
     }

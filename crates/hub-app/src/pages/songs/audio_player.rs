@@ -24,11 +24,11 @@ use hub_model::{
 
 use crate::{
     audio::{AudioData, LoadError, TrackState, audio},
-    components::{Toast, push_toast},
+    components::{Toast, pressable, show_toast, tip},
     errors::error_toast,
     i18n::{t, t_args},
     runtime,
-    theme::{HubThemeExt as _, rgb},
+    theme::{HubThemeExt as _, Palette, rgb},
 };
 
 /// How often the position is shown while playing.
@@ -66,7 +66,6 @@ pub fn format_time(secs: f64) -> String {
     format!("{minutes}:{seconds:02}")
 }
 
-/// The player.
 pub struct AudioPlayer {
     song: Option<SongAudio>,
     /// the preview that could not be played, so the file on disk plays instead
@@ -77,10 +76,9 @@ pub struct AudioPlayer {
     paused: bool,
     time: f64,
     duration: f64,
-    /// a preview is being fetched; a click cancels it
-    fetching: bool,
     dragging: bool,
     slider: Entity<SliderState>,
+    /// the preview's download; a click cancels it
     fetch: Option<Task<()>>,
     poll: Option<Task<()>>,
     _subscription: Subscription,
@@ -111,7 +109,6 @@ impl AudioPlayer {
             paused: true,
             time: 0.,
             duration: 0.,
-            fetching: false,
             dragging: false,
             slider,
             fetch: None,
@@ -131,15 +128,6 @@ impl AudioPlayer {
             self.reset(window, cx);
         }
         cx.notify();
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.paused
-    }
-
-    /// Seconds played and the length (0 when unknown).
-    pub fn times(&self) -> (f64, f64) {
-        (self.time, self.duration)
     }
 
     fn preview_url(&self) -> Option<String> {
@@ -163,7 +151,6 @@ impl AudioPlayer {
         self.stop_engine();
         self.fetch = None;
         self.poll = None;
-        self.fetching = false;
         self.paused = true;
         self.time = 0.;
         self.duration = 0.;
@@ -176,9 +163,9 @@ impl AudioPlayer {
         }
     }
 
-    /// Play or pause (old `TogglePlay`).
+    /// Play or pause.
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.fetching {
+        if self.fetch.is_some() {
             self.cancel_fetch(cx);
             return;
         }
@@ -208,7 +195,6 @@ impl AudioPlayer {
     /// Drops the preview download; its result is ignored.
     fn cancel_fetch(&mut self, cx: &mut Context<Self>) {
         self.fetch = None;
-        self.fetching = false;
         self.paused = true;
         cx.notify();
     }
@@ -219,7 +205,6 @@ impl AudioPlayer {
         match source {
             Source::Preview(url) => {
                 // shows Pause while it downloads
-                self.fetching = true;
                 self.paused = false;
                 let fetch_url = url.clone();
                 self.fetch = Some(runtime::spawn_on_window(
@@ -227,12 +212,12 @@ impl AudioPlayer {
                     cx,
                     async move { hub_core::http::get_bytes(&fetch_url).await },
                     move |this, result, window, cx| {
-                        this.fetching = false;
+                        this.fetch = None;
                         // the song changed meanwhile
                         if this.source() != Some(Source::Preview(url.clone())) {
                             return;
                         }
-                        match result.unwrap_or_else(|panic| Err(panic.to_string().into())) {
+                        match runtime::settled(result) {
                             Ok(bytes) => {
                                 let hint = url.rsplit('.').next().map(str::to_lowercase);
                                 let data = AudioData::Bytes {
@@ -267,7 +252,7 @@ impl AudioPlayer {
         cx.notify();
     }
 
-    /// The preview could not play: the song on disk plays instead (old `PreviewFailed`).
+    /// The preview could not play: the song on disk plays instead.
     fn preview_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.loaded = None;
         self.paused = true;
@@ -281,8 +266,7 @@ impl AudioPlayer {
         self.start(Source::Local(local), window, cx);
     }
 
-    /// A local file could not play.
-    fn local_failed(&self, path: &std::path::Path, error: &LoadError, window: &mut Window, cx: &mut Context<Self>) {
+    fn local_failed(&self, path: &std::path::Path, error: &LoadError, cx: &mut Context<Self>) {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -292,7 +276,7 @@ impl AudioPlayer {
                 .details(path.display().to_string()),
             other => error_toast("songs.error.audio_failed", &other.to_string().into()),
         };
-        push_toast(window, cx, toast);
+        show_toast(cx, toast);
     }
 
     fn seek(&mut self, secs: f64, cx: &mut Context<Self>) {
@@ -364,16 +348,14 @@ impl AudioPlayer {
                 self.loaded = None;
                 self.paused = true;
                 match (&source, &error) {
-                    (_, LoadError::Device(_)) => push_toast(
-                        window,
-                        cx,
-                        error_toast("songs.error.audio_failed", &error.to_string().into()),
-                    ),
+                    (_, LoadError::Device(_)) => {
+                        show_toast(cx, error_toast("songs.error.audio_failed", &error.to_string().into()))
+                    }
                     (Source::Preview(_), _) => {
                         log::warn!("The preview could not play: {error}");
                         self.preview_failed(window, cx);
                     }
-                    (Source::Local(path), _) => self.local_failed(path, &error, window, cx),
+                    (Source::Local(path), _) => self.local_failed(path, &error, cx),
                 }
                 cx.notify();
                 false
@@ -399,7 +381,7 @@ impl Drop for AudioPlayer {
 }
 
 impl Render for AudioPlayer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = cx.hub_theme();
         let locale = Some(hub_i18n::locale());
         let (title, subtitle) = match &self.song {
@@ -410,6 +392,7 @@ impl Render for AudioPlayer {
             None => (String::new(), String::new()),
         };
         let icon_color = if hub.is_dark() { rgb(0x2E2E2E) } else { rgb(0xFFFFFF) };
+        let [rest, hover, pressed, track] = [500, 400, 600, 800].map(|n| hub.shade(Palette::Primary, n));
         let label: SharedString = if self.paused {
             t("player.play")
         } else {
@@ -423,18 +406,16 @@ impl Render for AudioPlayer {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(0x73C1FC))
-            .hover(|s| s.bg(rgb(0xB0DDFF)))
-            .active(|s| s.bg(rgb(0x3BA5F7)))
-            .cursor_pointer()
+            .bg(rest)
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
             .child(
                 Icon::new(if self.paused { IconName::Play } else { IconName::Pause })
                     .size(px(20.))
                     .text_color(icon_color),
             )
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx))
-            .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)))
-            .test_support();
+            .tooltip(tip(label));
+        let play = pressable(play, cx.listener(|this, _, window, cx| this.toggle(window, cx)), cx).test_support();
         let duration = if self.duration > 0. {
             format_time(self.duration)
         } else {
@@ -442,16 +423,18 @@ impl Render for AudioPlayer {
         };
         let slider = div()
             .id("audio-position")
+            .relative()
             .flex_1()
             .min_w_0()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_key(event, window, cx)))
+            // the component's own track is thin and pale
+            .child(div().absolute().top(px(8.)).w_full().h(px(8.)).rounded_full().bg(track))
             .child(
                 Slider::new(&self.slider)
                     .accessibility_label(t("player.position"))
                     .disabled(self.duration <= 0.),
             )
             .test_support();
-        let _ = window;
         h_flex()
             .id("audio-player")
             .w_full()
@@ -489,7 +472,7 @@ mod tests {
     use gpui_kit::{TestAppContext, test::TestWindowExt as _};
 
     #[test]
-    fn times_read_like_before() {
+    fn times_read_as_minutes_and_seconds() {
         assert_eq!(format_time(0.), "0:00");
         assert_eq!(format_time(9.9), "0:09");
         assert_eq!(format_time(75.), "1:15");
@@ -518,8 +501,8 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        assert!(player.read_with(cx, |p, _| p.is_paused()));
-        assert_eq!(player.read_with(cx, |p, _| p.times()), (0., 0.));
+        assert!(player.read_with(cx, |p, _| p.paused));
+        assert_eq!(player.read_with(cx, |p, _| (p.time, p.duration)), (0., 0.));
     }
 
     #[gpui::test]
@@ -529,7 +512,6 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             player.update(cx, |p, _| {
                 // mid download, as start leaves it
-                p.fetching = true;
                 p.paused = false;
                 p.fetch = Some(Task::ready(()));
             });
@@ -539,8 +521,8 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         player.read_with(cx, |p, _| {
-            assert!(p.is_paused());
-            assert!(!p.fetching && p.fetch.is_none() && p.loaded.is_none());
+            assert!(p.paused);
+            assert!(p.fetch.is_none() && p.loaded.is_none());
         });
     }
 

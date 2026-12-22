@@ -1,24 +1,9 @@
 //! Shape checks for network catalogs: a malformed entry is dropped, never the whole list.
 
 use serde_json::{Map, Value};
-use thiserror::Error;
 
 use crate::assets::{AssetCatalog, AssetInfo, AssetType};
 use crate::types::{GitHubAsset, GitHubRelease, SoundtrackEntry};
-
-#[derive(Debug, Error)]
-pub enum ValidateError {
-    #[error("The soundtrack catalog is not a list")]
-    SoundtrackNotList,
-    #[error("The asset catalog is not an object")]
-    AssetsNotObject,
-    #[error("The answer is not a GitHub release")]
-    NotRelease,
-    #[error("The answer is not a list of GitHub releases")]
-    NotReleaseList,
-    #[error("Invalid JSON: {0}")]
-    Json(#[from] serde_json::Error),
-}
 
 /// Entries that passed, and how many were dropped (for the log).
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +14,10 @@ pub struct Validated<T> {
 
 pub(crate) fn is_string_array(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Array(list)) if list.iter().all(Value::is_string))
+}
+
+fn json(bytes: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice(bytes).map_err(|e| format!("Invalid JSON: {e}"))
 }
 
 /// Keeps the entries that are objects and pass `valid`.
@@ -42,21 +31,21 @@ fn keep_valid<T>(list: &[Value], valid: impl Fn(&Map<String, Value>) -> Option<T
 }
 
 /// Soundtrack catalog (a list of songs); songs missing a field the Hub reads are dropped.
-pub fn valid_soundtrack(raw: &Value) -> Result<Validated<SoundtrackEntry>, ValidateError> {
-    let list = raw.as_array().ok_or(ValidateError::SoundtrackNotList)?;
+pub fn valid_soundtrack(raw: &Value) -> Result<Validated<SoundtrackEntry>, String> {
+    let list = raw.as_array().ok_or("The soundtrack catalog is not a list")?;
     Ok(keep_valid(list, |entry| {
         serde_json::from_value(Value::Object(entry.clone())).ok()
     }))
 }
 
 /// [`valid_soundtrack`] on the raw bytes of the file.
-pub fn valid_soundtrack_slice(bytes: &[u8]) -> Result<Validated<SoundtrackEntry>, ValidateError> {
-    valid_soundtrack(&serde_json::from_slice(bytes)?)
+pub fn valid_soundtrack_slice(bytes: &[u8]) -> Result<Validated<SoundtrackEntry>, String> {
+    valid_soundtrack(&json(bytes)?)
 }
 
 /// Asset catalog; a missing type gives an empty list. Also returns how many entries were dropped.
-pub fn valid_asset_catalog(raw: &Value) -> Result<(AssetCatalog, usize), ValidateError> {
-    let object = raw.as_object().ok_or(ValidateError::AssetsNotObject)?;
+pub fn valid_asset_catalog(raw: &Value) -> Result<(AssetCatalog, usize), String> {
+    let object = raw.as_object().ok_or("The asset catalog is not an object")?;
     let mut catalog = AssetCatalog::default();
     let mut ignored = 0;
     for asset_type in AssetType::ALL {
@@ -71,8 +60,8 @@ pub fn valid_asset_catalog(raw: &Value) -> Result<(AssetCatalog, usize), Validat
 }
 
 /// [`valid_asset_catalog`] on the raw bytes of the file.
-pub fn valid_asset_catalog_slice(bytes: &[u8]) -> Result<(AssetCatalog, usize), ValidateError> {
-    valid_asset_catalog(&serde_json::from_slice(bytes)?)
+pub fn valid_asset_catalog_slice(bytes: &[u8]) -> Result<(AssetCatalog, usize), String> {
+    valid_asset_catalog(&json(bytes)?)
 }
 
 // A rate-limit message or an error page is not a release
@@ -96,13 +85,13 @@ fn as_release(raw: &Value) -> Option<GitHubRelease> {
 }
 
 /// One GitHub release; anything else is refused.
-pub fn valid_release(raw: &Value) -> Result<GitHubRelease, ValidateError> {
-    as_release(raw).ok_or(ValidateError::NotRelease)
+pub fn valid_release(raw: &Value) -> Result<GitHubRelease, String> {
+    as_release(raw).ok_or_else(|| "The answer is not a GitHub release".to_string())
 }
 
 /// A list of GitHub releases; entries that are not releases are dropped.
-pub fn valid_release_list(raw: &Value) -> Result<Vec<GitHubRelease>, ValidateError> {
-    let list = raw.as_array().ok_or(ValidateError::NotReleaseList)?;
+pub fn valid_release_list(raw: &Value) -> Result<Vec<GitHubRelease>, String> {
+    let list = raw.as_array().ok_or("The answer is not a list of GitHub releases")?;
     Ok(list.iter().filter_map(as_release).collect())
 }
 

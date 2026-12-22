@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use thiserror::Error;
 
 use crate::install::InstallEntry;
 use crate::paths::is_plain_rel_path;
@@ -42,12 +41,6 @@ pub fn filter_region(catalog: Vec<SoundtrackEntry>, language: &str) -> Vec<Sound
         .collect()
 }
 
-#[derive(Debug, Error)]
-pub enum IndexError {
-    #[error("No commit in {0}")]
-    NoCommit(String),
-}
-
 /// One file of the repository: git blob SHA and size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedBlob {
@@ -65,11 +58,11 @@ pub struct SoundtrackIndex {
 }
 
 /// Head commit from the branch answer; it must be a full 40-digit hex SHA.
-pub fn parse_branch_commit(raw: &Value) -> Result<String, IndexError> {
+pub fn parse_branch_commit(raw: &Value) -> Result<String, String> {
     let sha = raw.get("commit").and_then(|c| c.get("sha")).and_then(Value::as_str);
     match sha {
         Some(sha) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(sha.to_string()),
-        _ => Err(IndexError::NoCommit(branch_url())),
+        _ => Err(format!("No commit in {}", branch_url())),
     }
 }
 
@@ -329,8 +322,7 @@ mod tests {
 
     #[test]
     fn hides_songs_in_their_region() {
-        let hidden = song("A\\B", &[]);
-        let mut hidden = hidden;
+        let mut hidden = song("A\\B", &[]);
         hidden.unique_id = "losTPEtAlSwANDERRBHLiXoUNdsetSUnaN".into();
         let shown = song("A\\C", &[]);
         assert_eq!(

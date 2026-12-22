@@ -1,21 +1,17 @@
 //! Home tab: sub-tab bar and the sub-pages.
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, TestSupportExt as _, Window, assets::IconName, component::v_flex,
+    AnyView, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Styled as _, Subscription, TestSupportExt as _, Window, assets::IconName, component::v_flex,
 };
 use hub_core::{BuildChannel, Instance};
-use hub_model::versions::is_version_at_least;
+use hub_model::{assets::AssetType, versions::is_version_at_least};
 
 use crate::{
     components::{TabItem, tab_bar},
     i18n::t,
     instances::InstanceStore,
-    pages::{
-        assets::{AssetKind, AssetsPage},
-        docs::DocsPage,
-        saves::SavesPage,
-    },
+    pages::{assets::AssetsPage, docs::DocsPage, saves::SavesPage},
 };
 
 pub mod overview;
@@ -33,31 +29,27 @@ pub enum HomeTab {
     Saves,
 }
 
+/// The bar; a tab's position is its element id, `home-tab-{position}`.
+const TABS: [(HomeTab, IconName, &str); 6] = [
+    (HomeTab::Overview, IconName::House, "home.tab.overview"),
+    (HomeTab::Skins, IconName::Palette, "assets.tab.skins"),
+    (HomeTab::Characters, IconName::User, "assets.tab.characters"),
+    (HomeTab::Puchicharas, IconName::Contrast, "assets.tab.puchicharas"),
+    (HomeTab::Docs, IconName::Book, "docs.title"),
+    (HomeTab::Saves, IconName::Save, "saves.tab"),
+];
+
 impl HomeTab {
-    pub const ALL: [HomeTab; 6] = [
-        HomeTab::Overview,
-        HomeTab::Skins,
-        HomeTab::Characters,
-        HomeTab::Puchicharas,
-        HomeTab::Docs,
-        HomeTab::Saves,
-    ];
-
-    /// Position in the bar; the tab element id is `home-tab-{index}`.
-    pub fn index(self) -> usize {
-        self as usize
+    /// Scrolls inside; the shell scrolls the others.
+    pub fn fills_height(self) -> bool {
+        self.asset_type().is_some()
     }
 
-    pub fn from_index(index: usize) -> Option<HomeTab> {
-        Self::ALL.get(index).copied()
-    }
-
-    /// The asset kind of the three asset tabs.
-    pub fn asset_kind(self) -> Option<AssetKind> {
+    fn asset_type(self) -> Option<AssetType> {
         match self {
-            HomeTab::Skins => Some(AssetKind::Skins),
-            HomeTab::Characters => Some(AssetKind::Characters),
-            HomeTab::Puchicharas => Some(AssetKind::Puchicharas),
+            HomeTab::Skins => Some(AssetType::Skins),
+            HomeTab::Characters => Some(AssetType::Characters),
+            HomeTab::Puchicharas => Some(AssetType::Puchicharas),
             _ => None,
         }
     }
@@ -75,6 +67,7 @@ pub struct HomeTabs {
 }
 
 impl HomeTabs {
+    #[cfg(test)]
     pub const ALL: HomeTabs = HomeTabs {
         assets: true,
         docs: true,
@@ -89,9 +82,7 @@ impl HomeTabs {
             HomeTab::Saves => self.saves,
         }
     }
-}
 
-impl HomeTabs {
     pub const NONE: HomeTabs = HomeTabs {
         assets: false,
         docs: false,
@@ -111,16 +102,12 @@ impl HomeTabs {
         }
     }
 
-    /// For the selected instance of the store; all tabs without a store.
+    /// For the selected instance.
     pub fn from_store(cx: &App) -> HomeTabs {
-        match InstanceStore::try_global(cx) {
-            Some(store) => {
-                let store = store.read(cx);
-                let active = store.active();
-                HomeTabs::for_instance(active, active.and_then(|inst| store.version(&inst.id)))
-            }
-            None => HomeTabs::ALL,
-        }
+        let store = InstanceStore::global(cx);
+        let store = store.read(cx);
+        let active = store.active();
+        HomeTabs::for_instance(active, active.and_then(|inst| store.version(&inst.id)))
     }
 }
 
@@ -130,24 +117,21 @@ pub struct HomePage {
     overview: Entity<Overview>,
     /// Created the first time an asset tab opens, then kept.
     assets: Option<Entity<AssetsPage>>,
-    /// Created when shown, dropped when left.
-    docs: Option<Entity<DocsPage>>,
-    saves: Option<Entity<SavesPage>>,
+    /// Docs or Saves, created when shown and dropped when left.
+    transient: Option<(HomeTab, AnyView)>,
     /// keeps `available` in step with the selected instance
-    _instances: Option<Subscription>,
+    _instances: Subscription,
     /// passes the latest release on to the asset tabs
     _overview: Subscription,
 }
 
 impl HomePage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let instances = InstanceStore::try_global(cx).map(|store| {
-            cx.observe_in(&store, window, |this, _, window, cx| {
-                let available = HomeTabs::from_store(cx);
-                if available != this.available {
-                    this.set_available(available, window, cx);
-                }
-            })
+        let instances = cx.observe_in(&InstanceStore::global(cx), window, |this, _, window, cx| {
+            let available = HomeTabs::from_store(cx);
+            if available != this.available {
+                this.set_available(available, window, cx);
+            }
         });
         let overview = cx.new(|cx| Overview::new(window, cx));
         let latest = cx.observe(&overview, |this: &mut Self, _, cx| this.pass_latest_version(cx));
@@ -156,8 +140,7 @@ impl HomePage {
             available: HomeTabs::from_store(cx),
             overview,
             assets: None,
-            docs: None,
-            saves: None,
+            transient: None,
             _instances: instances,
             _overview: latest,
         }
@@ -171,7 +154,7 @@ impl HomePage {
         }
     }
 
-    /// The sub-tabs offered now.
+    #[cfg(test)]
     pub fn available(&self) -> HomeTabs {
         self.available
     }
@@ -180,10 +163,12 @@ impl HomePage {
         self.tab
     }
 
+    #[cfg(test)]
     pub fn overview(&self) -> &Entity<Overview> {
         &self.overview
     }
 
+    #[cfg(test)]
     pub fn assets(&self) -> Option<&Entity<AssetsPage>> {
         self.assets.as_ref()
     }
@@ -196,7 +181,7 @@ impl HomePage {
             HomeTab::Overview
         };
         self.tab = tab;
-        if let Some(kind) = tab.asset_kind() {
+        if let Some(kind) = tab.asset_type() {
             match &self.assets {
                 Some(assets) => assets.update(cx, |page, cx| page.set_kind(kind, cx)),
                 None => {
@@ -205,16 +190,14 @@ impl HomePage {
                 }
             }
         }
-        self.docs = match (tab, self.docs.take()) {
-            (HomeTab::Docs, Some(docs)) => Some(docs),
-            (HomeTab::Docs, None) => Some(cx.new(|cx| DocsPage::new(window, cx))),
-            _ => None,
-        };
-        self.saves = match (tab, self.saves.take()) {
-            (HomeTab::Saves, Some(saves)) => Some(saves),
-            (HomeTab::Saves, None) => Some(cx.new(|cx| SavesPage::new(window, cx))),
-            _ => None,
-        };
+        if !matches!(&self.transient, Some((shown, _)) if *shown == tab) {
+            self.transient = match tab {
+                HomeTab::Docs => Some(cx.new(|cx| DocsPage::new(window, cx)).into()),
+                HomeTab::Saves => Some(cx.new(|cx| SavesPage::new(window, cx)).into()),
+                _ => None,
+            }
+            .map(|view| (tab, view));
+        }
         cx.notify();
     }
 
@@ -226,56 +209,11 @@ impl HomePage {
         self.select(tab, window, cx);
     }
 
-    fn tab_items(&self) -> Vec<TabItem> {
-        let mut items = vec![TabItem::new(
-            HomeTab::Overview.index(),
-            IconName::House,
-            t("home.tab.overview"),
-        )];
-        if self.available.assets {
-            items.push(TabItem::new(
-                HomeTab::Skins.index(),
-                IconName::Palette,
-                t("assets.tab.skins"),
-            ));
-            items.push(TabItem::new(
-                HomeTab::Characters.index(),
-                IconName::User,
-                t("assets.tab.characters"),
-            ));
-            items.push(TabItem::new(
-                HomeTab::Puchicharas.index(),
-                IconName::Contrast,
-                t("assets.tab.puchicharas"),
-            ));
-        }
-        if self.available.docs {
-            items.push(TabItem::new(HomeTab::Docs.index(), IconName::Book, t("docs.title")));
-        }
-        if self.available.saves {
-            items.push(TabItem::new(HomeTab::Saves.index(), IconName::Save, t("saves.tab")));
-        }
-        items
-    }
-
-    fn content(&self) -> AnyElement {
+    fn content(&self) -> Option<AnyView> {
         match self.tab {
-            HomeTab::Overview => self.overview.clone().into_any_element(),
-            HomeTab::Skins | HomeTab::Characters | HomeTab::Puchicharas => self
-                .assets
-                .clone()
-                .map(IntoElement::into_any_element)
-                .unwrap_or_else(|| self.overview.clone().into_any_element()),
-            HomeTab::Docs => self
-                .docs
-                .clone()
-                .map(IntoElement::into_any_element)
-                .unwrap_or_else(|| self.overview.clone().into_any_element()),
-            HomeTab::Saves => self
-                .saves
-                .clone()
-                .map(IntoElement::into_any_element)
-                .unwrap_or_else(|| self.overview.clone().into_any_element()),
+            HomeTab::Overview => Some(self.overview.clone().into()),
+            HomeTab::Docs | HomeTab::Saves => self.transient.as_ref().map(|(_, view)| view.clone()),
+            _ => self.assets.clone().map(AnyView::from),
         }
     }
 }
@@ -283,14 +221,18 @@ impl HomePage {
 impl Render for HomePage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
+        let items = TABS
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (tab, ..))| self.available.offers(*tab))
+            .map(|(index, (_, icon, label))| TabItem::new(index, icon, t(label)))
+            .collect();
         let bar = tab_bar(
             "home-tab",
-            self.tab_items(),
-            self.tab.index(),
+            items,
+            self.tab as usize,
             move |index, window, cx| {
-                if let Some(tab) = HomeTab::from_index(index) {
-                    this.update(cx, |home, cx| home.select(tab, window, cx)).ok();
-                }
+                this.update(cx, |home, cx| home.select(TABS[index].0, window, cx)).ok();
             },
             cx,
         );
@@ -301,8 +243,8 @@ impl Render for HomePage {
             .min_h_0()
             .gap_4()
             .child(bar)
-            // docs take the height left; other sub-pages size to content
-            .child(v_flex().w_full().flex_1().min_h_0().child(self.content()))
+            // the asset table takes the height left; other sub-pages size to content
+            .child(v_flex().w_full().flex_1().min_h_0().children(self.content()))
             .test_support()
     }
 }

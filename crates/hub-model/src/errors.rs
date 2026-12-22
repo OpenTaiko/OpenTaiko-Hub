@@ -1,34 +1,10 @@
-//! Classifies backend error text into translation keys.
+//! Translation keys of error causes.
 
 pub const RATE_LIMITED: &str = "errors.rate_limited";
 pub const NOT_FOUND: &str = "errors.not_found";
 pub const DISK_FULL: &str = "errors.disk_full";
 pub const ACCESS_DENIED: &str = "errors.access_denied";
 pub const OFFLINE: &str = "errors.offline";
-
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-// "HTTP 403", "HTTP error status: 429": the code ends at a word boundary
-fn has_http_status(raw: &str, codes: &[&str]) -> bool {
-    let bytes = raw.as_bytes();
-    for (at, _) in raw.match_indices("HTTP ") {
-        let mut rest = &raw[at + 5..];
-        if let Some(r) = rest.strip_prefix("error status: ") {
-            rest = r;
-        }
-        for code in codes {
-            if let Some(after) = rest.strip_prefix(code) {
-                let end = raw.len() - after.len();
-                if end >= bytes.len() || !is_word_byte(bytes[end]) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
 
 fn contains_any(lower: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| lower.contains(n))
@@ -50,12 +26,6 @@ fn os_error_code(raw: &str) -> Option<u32> {
 /// Translation key of the error's cause, when it is a known one. `windows` picks which
 /// system's error numbers apply.
 pub fn error_cause(raw: &str, windows: bool) -> Option<&'static str> {
-    if has_http_status(raw, &["403", "429"]) {
-        return Some(RATE_LIMITED);
-    }
-    if has_http_status(raw, &["404"]) {
-        return Some(NOT_FOUND);
-    }
     let lower = raw.to_lowercase();
     if contains_any(&lower, &["no space left", "not enough space"]) {
         return Some(DISK_FULL);
@@ -142,22 +112,12 @@ mod tests {
     }
 
     #[test]
-    fn knows_network_and_server_failures_by_their_words() {
-        assert_eq!(error_cause("HTTP error status: 403", false), Some(RATE_LIMITED));
-        assert_eq!(error_cause("HTTP 429", false), Some(RATE_LIMITED));
-        assert_eq!(error_cause("HTTP error status: 404", false), Some(NOT_FOUND));
+    fn knows_network_failures_by_their_words() {
         assert_eq!(
             error_cause("Request to https://x failed: error sending request", false),
             Some(OFFLINE)
         );
         assert_eq!(error_cause("something else", false), None);
-    }
-
-    #[test]
-    fn status_codes_end_at_a_word_boundary() {
-        assert_eq!(error_cause("HTTP error status: 4040", false), None);
-        assert_eq!(error_cause("HTTP 404: gone", false), Some(NOT_FOUND));
-        assert_eq!(error_cause("HTTP 4031", false), None);
     }
 
     #[test]

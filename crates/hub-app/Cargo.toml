@@ -26,8 +26,9 @@ log.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 jiff = "1.1"
+# background.rs: the frame type of gpui's pictures
+image = { version = "0.25", default-features = false }
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 
 # folder dialog; on Linux through the desktop portal, no GTK

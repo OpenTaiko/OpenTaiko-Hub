@@ -27,7 +27,7 @@ const INDEX_MAX_STALE: Duration = Duration::from_secs(30 * 60);
 const INDEX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
 /// Songs a bulk download runs at once.
-pub const BULK_SONG_CONCURRENCY: usize = 3;
+const BULK_SONG_CONCURRENCY: usize = 3;
 
 /// Genre files kept beside the songs.
 const GENRE_FILES: [&str; 2] = ["box.def", "default.png"];
@@ -43,7 +43,7 @@ fn songs_dir(guard: &Guard) -> Result<PathBuf> {
 
 /// The catalog from the bytes of soundtrack_info.json, without the songs hidden for `language`.
 pub fn parse_catalog(bytes: &[u8], language: &str) -> Result<Vec<SoundtrackEntry>> {
-    let valid = valid_soundtrack_slice(bytes).map_err(|e| Error::from(e.to_string()))?;
+    let valid = valid_soundtrack_slice(bytes)?;
     if valid.ignored > 0 {
         log::warn!(
             "Ignored {} malformed soundtrack entr{}",
@@ -70,8 +70,7 @@ where
 {
     // the head is GitHub's answer of now, never a cached copy
     let url = branch_url();
-    let commit =
-        parse_branch_commit(&json(&url, &fetch(url.clone(), true).await?)?).map_err(|e| Error::from(e.to_string()))?;
+    let commit = parse_branch_commit(&json(&url, &fetch(url.clone(), true).await?)?)?;
     // GitHub counts every request, so the tree is read only when the head moved
     if let Some(previous) = previous.filter(|p| p.is_at(&commit)) {
         return Ok(previous);
@@ -213,6 +212,7 @@ pub enum SongFailure {
 }
 
 pub use super::PercentFn;
+use super::{percent_of, MEGABYTE};
 
 /// Downloads or updates one song in the shared Songs folder; returns what to record.
 // `installed` keeps its folder and loses stale charts; genre files: GenreMetadata
@@ -244,14 +244,9 @@ pub async fn install_song(
     let entries = song_install_entries(song, index.as_deref());
     let kept: Vec<String> = entries.iter().map(|e| e.rel_path.clone()).collect();
 
-    let total = song.chart_size * 1024.0 * 1024.0;
-    let received = Arc::new(Mutex::new(0i64));
-    let progress: ProgressFn = Arc::new(move |p| {
-        let mut sum = received.lock().unwrap_or_else(|e| e.into_inner());
-        *sum += p.progress;
-        on_percent(100.0 * (*sum as f64) / total);
-    });
-    if let Err(e) = install_files(guard, jobs, job, &base.join(&rel_path), entries, None, progress).await {
+    let total = song.chart_size * MEGABYTE;
+    let progress: ProgressFn = Arc::new(move |p| on_percent(percent_of(p.received as f64, total)));
+    if let Err(e) = install_files(guard, jobs, job, &base.join(&rel_path), entries, progress).await {
         if e.is_cancelled() {
             return Err(SongFailure::Cancelled);
         }
@@ -285,8 +280,6 @@ pub struct BulkStep {
     /// Some when it was installed.
     pub installed: Option<LocalSong>,
     pub done: usize,
-    pub failed: usize,
-    pub total: usize,
     /// Megabytes of the run still to come.
     pub mb_left: f64,
 }
@@ -382,8 +375,6 @@ pub async fn install_songs(
                     unique_id: id,
                     installed,
                     done: run.report.done,
-                    failed: run.report.failed,
-                    total,
                     mb_left: run.mb_left,
                 }
             };
@@ -497,8 +488,8 @@ impl GenreMetadata {
                 git_sha: remote_file.git_sha.clone(),
                 size: remote_file.size,
             };
-            match install_files(guard, jobs, job, &dir, vec![entry], None, Arc::new(|_| {})).await {
-                Ok(report) if report.downloaded.is_empty() => {}
+            match install_files(guard, jobs, job, &dir, vec![entry], Arc::new(|_| {})).await {
+                Ok(0) => {}
                 Ok(_) => {
                     update.changed = true;
                     if let Some(sha) = remote_file.git_sha {

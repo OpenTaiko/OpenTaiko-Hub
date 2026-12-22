@@ -1,19 +1,22 @@
 //! Library header and the banners above it.
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _, Styled as _,
+    TestSupportExt as _,
     assets::IconName,
-    component::{Disableable as _, Icon, Sizable as _, h_flex, input::Input, spinner::Spinner, v_flex},
+    component::{Disableable as _, Icon, Sizable as _, button::Button, h_flex, input::Input, v_flex},
     div,
     prelude::*,
     px,
 };
 use hub_model::{format::format_size, library::Scope};
 
-use super::{SongsPage, rows::ld};
+use super::{
+    SongsPage,
+    rows::{get_button, ld},
+};
 use crate::{
-    components::{ButtonKind, card, h2, h3, hub_button},
+    components::{ButtonKind, cancel_button, card, fetch_error, h2, h3, hub_button, icon_button, pressable, spinner},
     i18n::{t, t_args},
     theme::{HubThemeExt as _, Palette, rgb},
 };
@@ -24,10 +27,6 @@ const SCOPES: [(Scope, &str, &str); 3] = [
     (Scope::Updates, "songs.scope.updates", "songs-scope-updates"),
 ];
 
-fn spinner() -> impl gpui_kit::IntoElement {
-    Spinner::new().icon(IconName::LoaderCircle).with_size(px(14.))
-}
-
 impl SongsPage {
     /// Catalog failure, duplicate folders and songs to migrate.
     pub(super) fn render_banners(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -35,21 +34,14 @@ impl SongsPage {
         let banner = |cx: &Context<Self>| card(cx).p_3().flex().flex_row().flex_wrap().items_center().gap_3();
         if self.catalog_failed {
             out.push(
-                banner(cx)
+                card(cx)
                     .id("songs-catalog-failed")
-                    .child(Icon::new(IconName::TriangleAlert).text_color(rgb(0xef4444)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::BOLD)
-                            .child(t("common.fetch_error")),
-                    )
-                    .child(
-                        hub_button("songs-catalog-retry", ButtonKind::Blue, cx)
-                            .icon(IconName::RefreshCw)
-                            .label(t("common.retry"))
-                            .on_click(cx.listener(|this, _, _, cx| this.load_catalog(false, cx))),
-                    )
+                    .p_3()
+                    .child(fetch_error(
+                        "songs-catalog-retry",
+                        cx.listener(|this, _, _, cx| this.load_catalog(false, cx)),
+                        cx,
+                    ))
                     .into_any_element(),
             );
         }
@@ -72,18 +64,22 @@ impl SongsPage {
                             .child(t_args(
                                 "songs.duplicates.banner",
                                 &[
-                                    ("count", (candidate.folders.len() as f64).into()),
+                                    ("count", candidate.folders.len().into()),
                                     ("instance", candidate.instance.name.as_str().into()),
                                 ],
                             ))
                             .child(div().text_sm().opacity(0.7).child(names)),
                     )
                     .child(
-                        hub_button(("songs-duplicates-clean", ix), ButtonKind::Green, cx)
-                            .icon(IconName::BrushCleaning)
-                            .label(t("songs.duplicates.button"))
-                            .disabled(self.duplicate_busy)
-                            .on_click(cx.listener(move |this, _, _, cx| this.clean_duplicates(id.clone(), cx))),
+                        icon_button(
+                            ("songs-duplicates-clean", ix),
+                            ButtonKind::Green,
+                            IconName::BrushCleaning,
+                            "songs.duplicates.button",
+                            cx,
+                        )
+                        .disabled(self.duplicate_busy)
+                        .on_click(cx.listener(move |this, _, _, cx| this.clean_duplicates(id.clone(), cx))),
                     )
                     .child(
                         hub_button(("songs-duplicates-later", ix), ButtonKind::Gray, cx)
@@ -93,7 +89,7 @@ impl SongsPage {
                     .into_any_element(),
             );
         }
-        let migrate_disabled = self.scanning || self.bulk_busy || self.song_busy() || self.migration_open;
+        let migrate_disabled = self.bulk_disabled() || self.migration_open;
         for (ix, candidate) in self.migration_candidates.iter().enumerate() {
             let id = candidate.instance.id.clone();
             let dismiss = id.clone();
@@ -104,16 +100,20 @@ impl SongsPage {
                     .child(div().flex_1().child(t_args(
                         "songs.migrate.banner",
                         &[
-                            ("count", (candidate.count as f64).into()),
+                            ("count", candidate.count.into()),
                             ("instance", candidate.instance.name.as_str().into()),
                         ],
                     )))
                     .child(
-                        hub_button(("songs-migrate-open", ix), ButtonKind::Green, cx)
-                            .icon(IconName::ArrowRightLeft)
-                            .label(t("songs.migrate.button"))
-                            .disabled(migrate_disabled)
-                            .on_click(cx.listener(move |this, _, window, cx| this.open_migration(&id, window, cx))),
+                        icon_button(
+                            ("songs-migrate-open", ix),
+                            ButtonKind::Green,
+                            IconName::ArrowRightLeft,
+                            "songs.migrate.button",
+                            cx,
+                        )
+                        .disabled(migrate_disabled)
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_migration(&id, window, cx))),
                     )
                     .child(
                         hub_button(("songs-migrate-later", ix), ButtonKind::Gray, cx)
@@ -129,21 +129,17 @@ impl SongsPage {
     /// Title row and search.
     pub(super) fn render_header(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let hub = cx.hub_theme().clone();
-        let locale = hub_i18n::locale();
         let installed = self.library.installed_count;
         let total = self.library.total_count;
         let outdated = self.library.outdated_count;
-        let missing = total.saturating_sub(installed);
         let percent = if total == 0 {
             0
         } else {
             (installed as f64 / total as f64 * 100.).round() as u32
         };
-        let busy = self.bulk_busy || self.song_busy();
 
         let path_chip = super::songs_base(cx).ok().map(|path| {
-            let shown = path.display().to_string();
-            h_flex()
+            let chip = h_flex()
                 .id("songs-library-path")
                 .max_w_full()
                 .gap_1()
@@ -154,81 +150,57 @@ impl SongsPage {
                 .border_1()
                 .border_color(hub.shade(Palette::Surface, 500).opacity(0.35))
                 .text_size(px(11.5))
-                .cursor_pointer()
                 .opacity(0.9)
                 .hover(|s| s.opacity(1.))
+                .focus(|s| s.opacity(1.))
                 .child(Icon::new(IconName::FolderOpen).size(px(12.)))
-                .child(div().min_w_0().truncate().child(shown))
-                .on_click(cx.listener(|this, _, _, cx| this.open_songs_folder(cx)))
+                .child(div().min_w_0().truncate().child(path.display().to_string()));
+            pressable(chip, cx.listener(|this, _, _, cx| this.open_songs_folder(cx)), cx)
         });
 
         let mut tools = h_flex().flex_none().gap(px(6.)).flex_wrap().child(
-            hub_button("songs-reload", ButtonKind::Blue, cx)
-                .icon(IconName::RefreshCw)
-                .label(t("common.reload"))
-                .disabled(self.scanning)
-                .on_click(cx.listener(|this, _, _, cx| this.crawl_songs(cx))),
+            icon_button(
+                "songs-reload",
+                ButtonKind::Blue,
+                IconName::RefreshCw,
+                "common.reload",
+                cx,
+            )
+            .disabled(self.scanning)
+            .on_click(cx.listener(|this, _, _, cx| this.crawl_songs(cx))),
         );
-        if missing > 0 || outdated > 0 {
-            tools = tools.child(
-                hub_button("songs-get-all", ButtonKind::Green, cx)
-                    .icon(IconName::Download)
-                    .label(format!(
-                        "{} {}",
-                        t_args(
-                            "songs.library.get_everything",
-                            &[("count", ((missing + outdated) as f64).into())]
-                        ),
-                        format_size(self.library.pending_mb, locale)
-                    ))
-                    .disabled(busy || self.scanning)
-                    .on_click(cx.listener(|this, _, _, cx| this.download_folder("", cx))),
-            );
+        if total.saturating_sub(installed) + outdated > 0 {
+            tools = tools.child(self.get_all_button("songs-get-all", cx));
         }
 
         let status: AnyElement = if self.scanning {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(spinner())
-                .child(t_args(
-                    "songs.scan.progress",
-                    &[("count", (self.scan_found as f64).into())],
-                ))
+                .child(spinner(px(14.), hub.text(), cx))
+                .child(t_args("songs.scan.progress", &[("count", self.scan_found.into())]))
                 .into_any_element()
-        } else if let Some(bulk) = &self.bulk_status {
+        } else if let Some(bulk) = &self.bulk {
             let text = if bulk.finishing {
-                t_args("bulk.finishing", &[("count", (bulk.done as f64).into())])
+                t_args("bulk.finishing", &[("count", bulk.done.into())])
             } else {
                 t_args(
                     "bulk.status",
                     &[
-                        ("done", (bulk.done as f64).into()),
-                        ("total", (bulk.total as f64).into()),
-                        ("size", format_size(bulk.mb_left, locale).into()),
+                        ("done", bulk.done.into()),
+                        ("total", bulk.total.into()),
+                        ("size", format_size(bulk.mb_left, hub_i18n::locale()).into()),
                     ],
                 )
             };
-            let cancelling = self.bulk_cancel_requested;
-            let mut cancel = hub_button("songs-bulk-cancel", ButtonKind::Gray, cx)
-                .label(if cancelling {
-                    t("jobs.cancelling")
-                } else {
-                    t("common.cancel")
-                })
-                .disabled(cancelling)
+            let cancel = cancel_button("songs-bulk-cancel", bulk.cancelling, cx)
                 .ml_2()
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_bulk(cx)));
-            cancel = if cancelling {
-                cancel.loading(true)
-            } else {
-                cancel.icon(IconName::Close)
-            };
             h_flex()
                 .gap_2()
                 .items_center()
                 .flex_wrap()
-                .child(spinner())
+                .child(spinner(px(14.), hub.text(), cx))
                 .child(text)
                 .child(cancel)
                 .into_any_element()
@@ -245,10 +217,7 @@ impl SongsPage {
                 )
                 .child(t_args(
                     "songs.library.summary",
-                    &[
-                        ("installed", (installed as f64).into()),
-                        ("total", (total as f64).into()),
-                    ],
+                    &[("installed", installed.into()), ("total", total.into())],
                 ))
                 .when(outdated > 0, |this| {
                     this.child(
@@ -257,7 +226,7 @@ impl SongsPage {
                             .text_color(ld(0xa1560a, 0xffc46b, cx))
                             .child(format!(
                                 "· {}",
-                                t_args("songs.library.updates_waiting", &[("count", (outdated as f64).into())])
+                                t_args("songs.library.updates_waiting", &[("count", outdated.into())])
                             )),
                     )
                 })
@@ -273,38 +242,35 @@ impl SongsPage {
             .bg(hub.shade(Palette::Surface, 500).opacity(0.18));
         for (scope, key, id) in SCOPES {
             let selected = self.scope == scope;
-            scopes = scopes.child(
-                h_flex()
-                    .id(id)
-                    .items_center()
-                    .gap(px(5.))
-                    .px(px(11.))
-                    .py(px(4.))
-                    .rounded(px(6.))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::BOLD)
-                    .cursor_pointer()
-                    .map(|this| {
-                        if selected {
-                            this.bg(primary_900).text_color(rgb(0xffffff))
-                        } else {
-                            this.opacity(0.7).hover(|s| s.opacity(1.))
-                        }
-                    })
-                    .child(t(key))
-                    .when(scope == Scope::Updates && outdated > 0, |this| {
-                        this.child(
-                            div()
-                                .px(px(5.))
-                                .rounded_full()
-                                .text_size(px(10.5))
-                                .bg(gpui_kit::white().opacity(0.22))
-                                .child(outdated.to_string()),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
-                    .test_support(),
-            );
+            let filter = h_flex()
+                .id(id)
+                .items_center()
+                .gap(px(5.))
+                .px(px(11.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::BOLD)
+                .map(|this| {
+                    if selected {
+                        this.bg(primary_900).text_color(rgb(0xffffff))
+                    } else {
+                        this.opacity(0.7).hover(|s| s.opacity(1.)).focus(|s| s.opacity(1.))
+                    }
+                })
+                .child(t(key))
+                .when(scope == Scope::Updates && outdated > 0, |this| {
+                    this.child(
+                        div()
+                            .px(px(5.))
+                            .rounded_full()
+                            .text_size(px(10.5))
+                            .bg(gpui_kit::white().opacity(0.22))
+                            .child(outdated.to_string()),
+                    )
+                });
+            let pick = cx.listener(move |this, _, _, cx| this.set_scope(scope, cx));
+            scopes = scopes.child(pressable(filter, pick, cx).test_support());
         }
 
         let search = div().flex_1().min_w(px(192.)).child(
@@ -349,6 +315,16 @@ impl SongsPage {
             .into_any_element()
     }
 
+    /// Downloads everything missing or outdated.
+    fn get_all_button(&self, id: &'static str, cx: &mut Context<Self>) -> Button {
+        let library = &self.library;
+        let count = library.total_count.saturating_sub(library.installed_count) + library.outdated_count;
+        let label = t_args("songs.library.get_everything", &[("count", count.into())]);
+        get_button(id, label, library.pending_mb, cx)
+            .disabled(self.bulk_disabled())
+            .on_click(cx.listener(|this, _, _, cx| this.download_folder("", cx)))
+    }
+
     /// The start card of an empty library, or the list of collections and songs.
     pub(super) fn render_collections(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let hub = cx.hub_theme().clone();
@@ -362,8 +338,6 @@ impl SongsPage {
             .bg(hub.pair(Palette::Surface, 100, 800));
 
         if self.library_empty() {
-            let locale = hub_i18n::locale();
-            let blocked = self.bulk_busy || self.song_busy() || self.scanning;
             return container
                 .child(
                     card(cx)
@@ -379,33 +353,28 @@ impl SongsPage {
                             h_flex()
                                 .gap_2()
                                 .flex_wrap()
+                                .child(self.get_all_button("songs-start-get", cx))
                                 .child(
-                                    hub_button("songs-start-get", ButtonKind::Green, cx)
-                                        .icon(IconName::Download)
-                                        .label(format!(
-                                            "{} {}",
-                                            t_args(
-                                                "songs.library.get_everything",
-                                                &[("count", (self.library.total_count as f64).into())]
-                                            ),
-                                            format_size(self.library.pending_mb, locale)
-                                        ))
-                                        .disabled(blocked)
-                                        .on_click(cx.listener(|this, _, _, cx| this.download_folder("", cx))),
+                                    icon_button(
+                                        "songs-start-open",
+                                        ButtonKind::Blue,
+                                        IconName::FolderOpen,
+                                        "songs.button.open_folder",
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_songs_folder(cx))),
                                 )
                                 .child(
-                                    hub_button("songs-start-open", ButtonKind::Blue, cx)
-                                        .icon(IconName::FolderOpen)
-                                        .label(t("songs.button.open_folder"))
-                                        .on_click(cx.listener(|this, _, _, cx| this.open_songs_folder(cx))),
-                                )
-                                .child(
-                                    hub_button("songs-start-new", ButtonKind::Blue, cx)
-                                        .icon(IconName::FolderPlus)
-                                        .label(t("songs.folder.new_folder"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.new_folder(String::new(), window, cx)
-                                        })),
+                                    icon_button(
+                                        "songs-start-new",
+                                        ButtonKind::Blue,
+                                        IconName::FolderPlus,
+                                        "songs.folder.new_folder",
+                                        cx,
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.new_folder(String::new(), window, cx)),
+                                    ),
                                 ),
                         )
                         .test_support(),
@@ -441,31 +410,13 @@ impl SongsPage {
                 .into_any_element();
         }
 
-        let ctx = std::rc::Rc::new(super::rows::RowCtx {
-            page: cx.entity().downgrade(),
-            selected_key: self.selected_key.clone(),
-            selected_folder: self.selected_folder.clone(),
-            progress: self.progress.clone(),
-            disabled: self.rows_disabled(),
-            bulk_disabled: self.bulk_disabled(),
-            art: self
-                .art
-                .items
-                .iter()
-                .filter_map(|(url, state)| match state {
-                    super::art::ArtState::Ready(image) => Some((url.clone(), image.clone())),
-                    _ => None,
-                })
-                .collect(),
-            locale: hub_i18n::locale(),
-        });
-        let rows = self.rows.clone();
         container
+            .on_key_down(cx.listener(Self::on_list_key))
             .child(
-                gpui_kit::list(self.list.clone(), move |ix, _window, cx| match rows.get(ix) {
-                    Some(row) => ctx.render(row, ix, cx),
-                    None => div().into_any_element(),
-                })
+                gpui_kit::list(
+                    self.list.clone(),
+                    cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)),
+                )
                 .size_full(),
             )
             .into_any_element()

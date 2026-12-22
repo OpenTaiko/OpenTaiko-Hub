@@ -12,14 +12,15 @@ use serde_json::{Map, Value};
 use crate::game::RunningGames;
 use crate::guard::Guard;
 use crate::jobs::Jobs;
+use crate::library::blocking;
+use crate::writes::SAVES_DB;
 use crate::{Error, Result};
 
-pub const SAVES_DB: &str = "Saves.db3";
 /// Version a database without `opentaiko_version` is taken to be.
-pub const DEFAULT_DB_VERSION: &str = "v0.6.0.0";
+const DEFAULT_DB_VERSION: &str = "v0.6.0.0";
 /// Playable slots, numbered 0 to 4.
 pub const SLOT_COUNT: i64 = 5;
-pub const PORTABLE_FORMAT: &str = "optk-save";
+const PORTABLE_FORMAT: &str = "optk-save";
 
 /// Longest wait for reading Saves.db3 before a load gives up.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -117,7 +118,7 @@ const SAVE_TABLES: [&str; 8] = [
 ];
 
 /// A row as column name to value.
-pub type SaveRow = Map<String, Value>;
+type SaveRow = Map<String, Value>;
 
 // -- database helpers (also used by artists and hof)
 
@@ -150,7 +151,7 @@ pub(crate) fn json_of(value: ValueRef<'_>) -> Value {
     }
 }
 
-/// `String(value ?? '')`: null reads as empty.
+/// `js_string`, null as empty.
 pub(crate) fn text_or_empty(value: &Value) -> String {
     if value.is_null() {
         String::new()
@@ -159,7 +160,7 @@ pub(crate) fn text_or_empty(value: &Value) -> String {
     }
 }
 
-/// `String(value)` as the old frontend wrote it.
+/// `value` as text; whole numbers without decimals.
 pub(crate) fn js_string(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -192,7 +193,7 @@ pub(crate) fn js_number(value: &Value) -> f64 {
     }
 }
 
-/// JavaScript truthiness.
+/// Not null, false, 0 or empty.
 pub(crate) fn js_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -208,7 +209,7 @@ fn or<'a>(row: &'a SaveRow, key: &str, fallback: &'a Value) -> &'a Value {
     row.get(key).filter(|v| !v.is_null()).unwrap_or(fallback)
 }
 
-// Math.max: NaN wins
+// NaN wins
 fn js_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
@@ -316,11 +317,22 @@ fn not_found(save_id: i64) -> Error {
     format!("Save {save_id} not found").into()
 }
 
+/// A text column, empty when null.
+fn text(row: &SaveRow, key: &str) -> String {
+    row.get(key).map(text_or_empty).unwrap_or_default()
+}
+
+/// Player name and slot of a save.
+fn name_and_slot(conn: &Connection, save_id: i64) -> Result<(String, Option<i64>)> {
+    let sql = "SELECT PlayerName, CurrentSlot FROM saves WHERE SaveId=?";
+    let row = one(conn, sql, &[id(save_id)])?.ok_or_else(|| not_found(save_id))?;
+    Ok((text(&row, "PlayerName"), slot_of(row.get("CurrentSlot"))))
+}
+
 // -- queries and edits on an open database
 
 /// One save of the list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveSummary {
     pub save_id: i64,
     pub name: String,
@@ -404,8 +416,8 @@ impl PortableSave {
     }
 
     /// The document as written to an export file.
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+    fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self).map_err(|e| e.to_string())?)
     }
 
     /// Player name of the saved row, "?" when it has none (for the confirm question).
@@ -418,7 +430,7 @@ impl PortableSave {
 }
 
 /// The database version, `DEFAULT_DB_VERSION` when it records none.
-pub fn read_db_version(conn: &Connection) -> String {
+fn read_db_version(conn: &Connection) -> String {
     match one(conn, "SELECT SupportedVersion FROM opentaiko_version", &[]) {
         Ok(Some(row)) => match row.get("SupportedVersion") {
             Some(v) if js_truthy(v) => js_string(v),
@@ -429,7 +441,7 @@ pub fn read_db_version(conn: &Connection) -> String {
 }
 
 /// Every save, playable slots first, then reserves.
-pub fn list_saves(conn: &Connection) -> Result<Vec<SaveSummary>> {
+fn list_saves(conn: &Connection) -> Result<Vec<SaveSummary>> {
     let has_uid = columns(conn, "saves")?.iter().any(|c| c == "SaveUID");
     let uid = if has_uid { "SaveUID" } else { "'' AS SaveUID" };
     let sql = format!(
@@ -439,15 +451,15 @@ pub fn list_saves(conn: &Connection) -> Result<Vec<SaveSummary>> {
         .iter()
         .map(|r| SaveSummary {
             save_id: js_number(or(r, "SaveId", &Value::Null)) as i64,
-            name: js_string(or(r, "PlayerName", &Value::String(String::new()))),
+            name: text(r, "PlayerName"),
             slot: slot_of(r.get("CurrentSlot")),
-            save_uid: js_string(or(r, "SaveUID", &Value::String(String::new()))),
+            save_uid: text(r, "SaveUID"),
         })
         .collect())
 }
 
 /// One save and everything attached to it, as a portable document.
-pub fn export_save(conn: &Connection, save_id: i64) -> Result<PortableSave> {
+fn export_save(conn: &Connection, save_id: i64) -> Result<PortableSave> {
     let save_cols = columns(conn, "saves")?;
     let present = present_cols(&SAVE_COLS, &save_cols);
     let save = one(
@@ -583,30 +595,12 @@ fn merge_best_plays(conn: &Connection, target: i64, plays: &[SaveRow]) -> Result
             };
             merged.push((field, value.cloned().unwrap_or(Value::Null)));
         }
-        if bp_cols.contains(&"ClearStatus") {
-            merged.push((
-                "ClearStatus",
-                number_value(js_max(
-                    number(&existing, "ClearStatus", -1),
-                    number(play, "ClearStatus", -1),
-                )),
-            ));
-        }
-        if bp_cols.contains(&"TowerBestFloor") {
-            merged.push((
-                "TowerBestFloor",
-                number_value(js_max(
-                    number(&existing, "TowerBestFloor", 0),
-                    number(play, "TowerBestFloor", 0),
-                )),
-            ));
-        }
-        // highest rather than a sum: importing twice must not inflate it
-        if bp_cols.contains(&"PlayCount") {
-            merged.push((
-                "PlayCount",
-                number_value(js_max(number(&existing, "PlayCount", 0), number(play, "PlayCount", 0))),
-            ));
+        // the highest, PlayCount too: importing twice must not inflate it
+        for (field, fallback) in [("ClearStatus", -1), ("TowerBestFloor", 0), ("PlayCount", 0)] {
+            if bp_cols.contains(&field) {
+                let best = js_max(number(&existing, field, fallback), number(play, field, fallback));
+                merged.push((field, number_value(best)));
+            }
         }
         if !merged.is_empty() {
             let sets: Vec<String> = merged.iter().map(|(c, _)| format!("{c}=?")).collect();
@@ -697,7 +691,7 @@ pub struct CreatedSave {
 }
 
 /// Adds an empty reserve save (no slot).
-pub fn create_save(conn: &Connection, player_name: &str, new_uid: &str) -> Result<CreatedSave> {
+fn create_save(conn: &Connection, player_name: &str, new_uid: &str) -> Result<CreatedSave> {
     let save_cols = columns(conn, "saves")?;
     let mut cols = vec!["PlayerName"];
     let mut params = vec![SqlValue::Text(player_name.into())];
@@ -729,15 +723,9 @@ pub struct DeletedSave {
 }
 
 /// Deletes a reserve save and everything attached to it; slotted saves are refused.
-pub fn delete_save(conn: &Connection, save_id: i64) -> Result<DeletedSave> {
-    let row = one(
-        conn,
-        "SELECT SaveId, PlayerName, CurrentSlot FROM saves WHERE SaveId=?",
-        &[id(save_id)],
-    )?
-    .ok_or_else(|| not_found(save_id))?;
-    let name = js_string(or(&row, "PlayerName", &Value::String(String::new())));
-    if row.get("CurrentSlot").is_some_and(|v| !v.is_null()) {
+fn delete_save(conn: &Connection, save_id: i64) -> Result<DeletedSave> {
+    let (name, slot) = name_and_slot(conn, save_id)?;
+    if slot.is_some() {
         return Ok(DeletedSave { deleted: false, name });
     }
     for table in SAVE_TABLES {
@@ -759,26 +747,18 @@ pub struct RebindResult {
     pub swapped_with_id: Option<i64>,
 }
 
-/// Moves a save to a slot, swapping with its holder; None (reserve) is refused.
-pub fn rebind_slot(conn: &Connection, save_id: i64, target_slot: Option<i64>) -> Result<RebindResult> {
-    let row = one(
-        conn,
-        "SELECT SaveId, PlayerName, CurrentSlot FROM saves WHERE SaveId=?",
-        &[id(save_id)],
-    )?
-    .ok_or_else(|| not_found(save_id))?;
-    let name = js_string(or(&row, "PlayerName", &Value::String(String::new())));
-    let from = slot_of(row.get("CurrentSlot"));
-    let unchanged = RebindResult {
-        changed: false,
-        swapped: false,
-        name: name.clone(),
-        swapped_with: None,
-        swapped_with_id: None,
-    };
-    let Some(to) = target_slot.filter(|to| from != Some(*to)) else {
-        return Ok(unchanged);
-    };
+/// Moves a save to a slot, swapping with its holder.
+fn rebind_slot(conn: &Connection, save_id: i64, to: i64) -> Result<RebindResult> {
+    let (name, from) = name_and_slot(conn, save_id)?;
+    if from == Some(to) {
+        return Ok(RebindResult {
+            changed: false,
+            swapped: false,
+            name,
+            swapped_with: None,
+            swapped_with_id: None,
+        });
+    }
 
     let occupant = one(
         conn,
@@ -788,12 +768,7 @@ pub fn rebind_slot(conn: &Connection, save_id: i64, target_slot: Option<i64>) ->
     let slot = |s: Option<i64>| s.map_or(SqlValue::Null, SqlValue::Integer);
     // CurrentSlot is unique (NULLs excepted): the moving save is parked first
     run(conn, "UPDATE saves SET CurrentSlot=NULL WHERE SaveId=?", &[id(save_id)])?;
-    let occupant = occupant.map(|o| {
-        (
-            js_number(or(&o, "SaveId", &Value::Null)) as i64,
-            js_string(or(&o, "PlayerName", &Value::String(String::new()))),
-        )
-    });
+    let occupant = occupant.map(|o| (js_number(or(&o, "SaveId", &Value::Null)) as i64, text(&o, "PlayerName")));
     if let Some((occupant_id, _)) = &occupant {
         run(
             conn,
@@ -820,33 +795,23 @@ pub fn rebind_slot(conn: &Connection, save_id: i64, target_slot: Option<i64>) ->
 pub struct ImportedSave {
     /// The imported player name, or the target's when the document has none.
     pub name: String,
-    pub slot: Option<i64>,
-    pub target_name: String,
 }
 
 /// Merges a portable save into one save without regressing it; idempotent.
 // the target keeps its slot and SaveUID; `fallback_uid` only fills an empty one
-pub fn import_save_into(
+fn import_save_into(
     conn: &Connection,
     portable: &PortableSave,
     target_save_id: i64,
     fallback_uid: &str,
 ) -> Result<ImportedSave> {
     let save_cols = columns(conn, "saves")?;
-    let target = one(
-        conn,
-        "SELECT SaveId, PlayerName, CurrentSlot FROM saves WHERE SaveId=?",
-        &[id(target_save_id)],
-    )?
-    .ok_or_else(|| not_found(target_save_id))?;
+    let (target_name, _) = name_and_slot(conn, target_save_id)?;
 
     merge_save_row(conn, target_save_id, &portable.save)?;
     if save_cols.iter().any(|c| c == "SaveUID") {
         let current = one(conn, "SELECT SaveUID FROM saves WHERE SaveId=?", &[id(target_save_id)])?;
-        let uid = current
-            .as_ref()
-            .map(|r| js_string(or(r, "SaveUID", &Value::String(String::new()))))
-            .unwrap_or_default();
+        let uid = current.map(|r| text(&r, "SaveUID")).unwrap_or_default();
         if uid.trim().is_empty() {
             run(
                 conn,
@@ -856,53 +821,21 @@ pub fn import_save_into(
         }
     }
     merge_best_plays(conn, target_save_id, &portable.best_plays)?;
-    union_insert(
-        conn,
-        "active_triggers",
-        "Trigger",
-        &portable.active_triggers,
-        target_save_id,
-    )?;
     merge_global_counters(conn, target_save_id, &portable.global_counters)?;
     apply_dan_titles(conn, target_save_id, &portable.dan_titles)?;
-    union_insert(
-        conn,
-        "nameplate_titles",
-        "NameplateId",
-        &portable.nameplate_titles,
-        target_save_id,
-    )?;
-    union_insert(
-        conn,
-        "unlocked_characters",
-        "Asset",
-        &portable.unlocked_characters,
-        target_save_id,
-    )?;
-    union_insert(
-        conn,
-        "unlocked_puchicharas",
-        "Asset",
-        &portable.unlocked_puchicharas,
-        target_save_id,
-    )?;
-    union_insert(
-        conn,
-        "unlocked_songs",
-        "Asset",
-        &portable.unlocked_songs,
-        target_save_id,
-    )?;
+    for (table, col, items) in [
+        ("active_triggers", "Trigger", &portable.active_triggers),
+        ("nameplate_titles", "NameplateId", &portable.nameplate_titles),
+        ("unlocked_characters", "Asset", &portable.unlocked_characters),
+        ("unlocked_puchicharas", "Asset", &portable.unlocked_puchicharas),
+        ("unlocked_songs", "Asset", &portable.unlocked_songs),
+    ] {
+        union_insert(conn, table, col, items, target_save_id)?;
+    }
 
-    let target_name = js_string(or(&target, "PlayerName", &Value::String(String::new())));
+    let imported_name = portable.save.get("PlayerName").filter(|v| !v.is_null());
     Ok(ImportedSave {
-        name: portable
-            .save
-            .get("PlayerName")
-            .filter(|v| !v.is_null())
-            .map_or_else(|| target_name.clone(), js_string),
-        slot: slot_of(target.get("CurrentSlot")),
-        target_name,
+        name: imported_name.map_or(target_name, js_string),
     })
 }
 
@@ -912,18 +845,12 @@ fn strip_v(version: &str) -> &str {
 
 /// True when an `imported` save is newer than the `current` database.
 // the game migrates older saves forward but cannot read newer ones
-pub fn is_newer_save(imported: Option<&str>, current: &str) -> bool {
+fn is_newer_save(imported: Option<&str>, current: &str) -> bool {
     let imported = imported.unwrap_or(current);
     hub_model::versions::compare_versions(strip_v(imported), strip_v(current)) == Some(Ordering::Greater)
 }
 
 // -- instance flows
-
-/// Name of the copy of Saves.db3 taken before a change, in local time.
-pub fn backup_name() -> String {
-    let now = jiff::ZonedDateTime::now();
-    format!("Saves-{}-{:03}.db3", now.strftime("%Y%m%d-%H%M%S"), now.millisecond())
-}
 
 /// File name offered when exporting a save.
 pub fn export_file_name(player_name: &str) -> String {
@@ -971,9 +898,7 @@ fn edit_lock() -> &'static tokio::sync::Mutex<()> {
 async fn read_db(guard: &Guard, instance_dir: &Path) -> Result<Option<(PathBuf, Vec<u8>)>> {
     let dir = {
         let (guard, dir) = (guard.clone(), instance_dir.to_path_buf());
-        tokio::task::spawn_blocking(move || guard.instance_dir(dir))
-            .await
-            .map_err(|e| e.to_string())??
+        blocking(move || guard.instance_dir(dir)).await?
     };
     let path = dir.join(SAVES_DB);
     if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
@@ -990,12 +915,7 @@ async fn on_db<T: Send + 'static>(
     read_only: bool,
     work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(move || {
-        let mut conn = open_bytes(&bytes, read_only)?;
-        work(&mut conn)
-    })
-    .await
-    .map_err(|e| Error::from(e.to_string()))?
+    blocking(move || work(&mut open_bytes(&bytes, read_only)?)).await
 }
 
 /// Reads the version and saves of an instance's Saves.db3; None when it has none.
@@ -1044,7 +964,7 @@ async fn edit<T: Send + 'static>(
     if let Some(bytes) = written {
         let _moving = jobs.in_flight();
         jobs.check_not_closing()?;
-        crate::writes::write_saves(guard, games, &dir, &backup_name(), bytes).await?;
+        crate::writes::write_saves(games, dir, bytes).await?;
     }
     Ok(SaveEdit::Done(result))
 }
@@ -1090,7 +1010,7 @@ pub async fn rebind_save_in(
     target_slot: i64,
 ) -> Result<SaveEdit<RebindResult>> {
     edit(guard, games, jobs, instance_dir, move |conn| {
-        let result = rebind_slot(conn, save_id, Some(target_slot))?;
+        let result = rebind_slot(conn, save_id, target_slot)?;
         let write = result.changed;
         Ok((result, write))
     })
@@ -1138,7 +1058,10 @@ pub async fn export_save_json(guard: &Guard, instance_dir: &Path, save_id: i64) 
     let Some((_, bytes)) = read_db(guard, instance_dir).await? else {
         return Ok(None);
     };
-    on_db(bytes, true, move |conn| Ok(Some(export_save(conn, save_id)?.to_json()))).await
+    on_db(bytes, true, move |conn| {
+        Ok(Some(export_save(conn, save_id)?.to_json()?))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1232,7 +1155,7 @@ mod tests {
         assert_eq!(doc.global_counters[0]["CounterValue"], json!(7.0));
         assert_eq!(doc.unlocked_characters, [json!("chara-a")]);
         assert!(export_save(&conn, 99).is_err());
-        let text = doc.to_json();
+        let text = doc.to_json().unwrap();
         assert_eq!(PortableSave::parse(&text).unwrap(), doc);
     }
 
@@ -1279,16 +1202,9 @@ mod tests {
         doc.dan_titles
             .push(serde_json::from_value(json!({ "DanTitleText": "Dan 2", "DanClearStatus": 2 })).unwrap());
 
-        for target_name in ["Bob", "Imported"] {
+        for _ in 0..2 {
             let result = import_save_into(&conn, &doc, 2, "fallback").unwrap();
-            assert_eq!(
-                result,
-                ImportedSave {
-                    name: "Imported".into(),
-                    slot: Some(1),
-                    target_name: target_name.into()
-                }
-            );
+            assert_eq!(result.name, "Imported");
         }
         let row: (String, i64, i64, String, Option<i64>) = conn
             .query_row(
@@ -1379,7 +1295,7 @@ mod tests {
             let mut stmt = conn.prepare("SELECT CurrentSlot FROM saves ORDER BY SaveId").unwrap();
             stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
         };
-        let swap = rebind_slot(&conn, 1, Some(1)).unwrap();
+        let swap = rebind_slot(&conn, 1, 1).unwrap();
         assert!(swap.changed && swap.swapped);
         assert_eq!(
             (swap.swapped_with.as_deref(), swap.swapped_with_id),
@@ -1388,13 +1304,12 @@ mod tests {
         assert_eq!(slots(&conn), [Some(1), Some(0), None]);
 
         // a reserve save entering a slot sends the occupant to reserve
-        rebind_slot(&conn, 3, Some(0)).unwrap();
+        rebind_slot(&conn, 3, 0).unwrap();
         assert_eq!(slots(&conn), [Some(1), None, Some(0)]);
 
-        let free = rebind_slot(&conn, 2, Some(4)).unwrap();
+        let free = rebind_slot(&conn, 2, 4).unwrap();
         assert!(free.changed && !free.swapped);
-        assert!(!rebind_slot(&conn, 2, Some(4)).unwrap().changed);
-        assert!(!rebind_slot(&conn, 2, None).unwrap().changed);
+        assert!(!rebind_slot(&conn, 2, 4).unwrap().changed);
         assert_eq!(slots(&conn), [Some(1), Some(4), Some(0)]);
     }
 
@@ -1408,13 +1323,12 @@ mod tests {
     }
 
     #[test]
-    fn names_backups_and_exports_safely() {
-        assert!(crate::writes::is_backup_name(&backup_name()));
+    fn names_exports_safely() {
         assert_eq!(export_file_name("a/b:c?"), "OpenTaiko-a_b_c_.optksave");
     }
 
     #[test]
-    fn reads_values_as_the_old_frontend_did() {
+    fn reads_values_of_any_column_type() {
         assert_eq!(js_string(&json!(3.0)), "3");
         assert_eq!(js_string(&json!(1.5)), "1.5");
         assert_eq!(js_number(&json!(" 12 ")), 12.0);
@@ -1429,83 +1343,73 @@ mod tests {
         (guard, tmp, dir)
     }
 
-    #[test]
-    fn edits_write_a_new_database_and_keep_a_backup() {
+    #[tokio::test]
+    async fn edits_write_a_new_database_and_keep_a_backup() {
         let (guard, _tmp, dir) = instance();
         let (games, jobs) = (RunningGames::default(), Jobs::default());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            assert_eq!(load_saves(&guard, &dir).await.unwrap(), None);
-            assert_eq!(
-                create_save_in(&guard, &games, &jobs, &dir, "x").await.unwrap(),
-                SaveEdit::NoDatabase
-            );
-            assert_eq!(export_save_json(&guard, &dir, 1).await.unwrap(), None);
+        assert_eq!(load_saves(&guard, &dir).await.unwrap(), None);
+        assert_eq!(
+            create_save_in(&guard, &games, &jobs, &dir, "x").await.unwrap(),
+            SaveEdit::NoDatabase
+        );
+        assert_eq!(export_save_json(&guard, &dir, 1).await.unwrap(), None);
 
-            std::fs::write(dir.join(SAVES_DB), fixture_bytes()).unwrap();
-            let view = load_saves(&guard, &dir).await.unwrap().unwrap();
-            assert_eq!((view.version.as_str(), view.saves.len()), ("v0.6.1.0", 3));
+        std::fs::write(dir.join(SAVES_DB), fixture_bytes()).unwrap();
+        let view = load_saves(&guard, &dir).await.unwrap().unwrap();
+        assert_eq!((view.version.as_str(), view.saves.len()), ("v0.6.1.0", 3));
 
-            let SaveEdit::Done(created) = create_save_in(&guard, &games, &jobs, &dir, "New").await.unwrap() else {
-                panic!()
-            };
-            assert_eq!(load_saves(&guard, &dir).await.unwrap().unwrap().saves.len(), 4);
-            let backups = std::fs::read_dir(dir.join("SavesBackup")).unwrap().count();
-            assert_eq!(backups, 1);
+        let SaveEdit::Done(created) = create_save_in(&guard, &games, &jobs, &dir, "New").await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(load_saves(&guard, &dir).await.unwrap().unwrap().saves.len(), 4);
+        let backups = std::fs::read_dir(dir.join("SavesBackup")).unwrap().count();
+        assert_eq!(backups, 1);
 
-            // a slotted save is not deleted and nothing is written
-            let SaveEdit::Done(kept) = delete_save_in(&guard, &games, &jobs, &dir, 1).await.unwrap() else {
-                panic!()
-            };
-            assert!(!kept.deleted);
-            assert_eq!(std::fs::read_dir(dir.join("SavesBackup")).unwrap().count(), 1);
+        // a slotted save is not deleted and nothing is written
+        let SaveEdit::Done(kept) = delete_save_in(&guard, &games, &jobs, &dir, 1).await.unwrap() else {
+            panic!()
+        };
+        assert!(!kept.deleted);
+        assert_eq!(std::fs::read_dir(dir.join("SavesBackup")).unwrap().count(), 1);
 
-            let SaveEdit::Done(gone) = delete_save_in(&guard, &games, &jobs, &dir, created.save_id)
-                .await
-                .unwrap()
-            else {
-                panic!()
-            };
-            assert!(gone.deleted);
+        let SaveEdit::Done(gone) = delete_save_in(&guard, &games, &jobs, &dir, created.save_id)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(gone.deleted);
 
-            let json = export_save_json(&guard, &dir, 1).await.unwrap().unwrap();
-            let mut doc = PortableSave::parse(&json).unwrap();
-            doc.db_version = Some("v9.0.0.0".into());
-            let newer = import_save_in(&guard, &games, &jobs, &dir, &doc, 2).await.unwrap();
-            assert_eq!(
-                newer,
-                SaveEdit::Done(ImportResult::Newer {
-                    imported: "v9.0.0.0".into(),
-                    current: "v0.6.1.0".into()
-                })
-            );
-            doc.db_version = None;
-            let SaveEdit::Done(ImportResult::Imported(done)) =
-                import_save_in(&guard, &games, &jobs, &dir, &doc, 2).await.unwrap()
-            else {
-                panic!()
-            };
-            assert_eq!(done.name, "Alice");
+        let json = export_save_json(&guard, &dir, 1).await.unwrap().unwrap();
+        let mut doc = PortableSave::parse(&json).unwrap();
+        doc.db_version = Some("v9.0.0.0".into());
+        let newer = import_save_in(&guard, &games, &jobs, &dir, &doc, 2).await.unwrap();
+        assert_eq!(
+            newer,
+            SaveEdit::Done(ImportResult::Newer {
+                imported: "v9.0.0.0".into(),
+                current: "v0.6.1.0".into()
+            })
+        );
+        doc.db_version = None;
+        let SaveEdit::Done(ImportResult::Imported(done)) =
+            import_save_in(&guard, &games, &jobs, &dir, &doc, 2).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(done.name, "Alice");
 
-            let SaveEdit::Done(moved) = rebind_save_in(&guard, &games, &jobs, &dir, 2, 3).await.unwrap() else {
-                panic!()
-            };
-            assert!(moved.changed && !moved.swapped);
-            let view = load_saves(&guard, &dir).await.unwrap().unwrap();
-            assert_eq!(view.saves.iter().find(|s| s.save_id == 2).unwrap().slot, Some(3));
-        });
+        let SaveEdit::Done(moved) = rebind_save_in(&guard, &games, &jobs, &dir, 2, 3).await.unwrap() else {
+            panic!()
+        };
+        assert!(moved.changed && !moved.swapped);
+        let view = load_saves(&guard, &dir).await.unwrap().unwrap();
+        assert_eq!(view.saves.iter().find(|s| s.save_id == 2).unwrap().slot, Some(3));
     }
 
-    #[test]
-    fn a_folder_that_is_no_instance_is_refused() {
+    #[tokio::test]
+    async fn a_folder_that_is_no_instance_is_refused() {
         let (guard, tmp) = crate::guard::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        assert!(runtime.block_on(load_saves(&guard, tmp.path())).is_err());
+        assert!(load_saves(&guard, tmp.path()).await.is_err());
     }
 }

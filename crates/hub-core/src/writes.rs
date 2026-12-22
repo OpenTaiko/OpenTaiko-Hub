@@ -5,15 +5,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::guard::Guard;
+use crate::guard::{has_extension, Guard};
 use crate::library::blocking;
 use crate::Result;
+use hub_model::types::HubOs;
 
-/// The Hub's own files in the app config folder: the instance list and the preferences.
-const SETTINGS_FILES: [&str; 2] = [INSTANCE_LIST, "settings.json"];
-
-const SAVES_DB: &str = "Saves.db3";
-/// Copies of Saves.db3 taken before each change, in the instance folder.
+pub(crate) const INSTANCE_LIST: &str = "instances.json";
+pub(crate) const SAVES_DB: &str = "Saves.db3";
+/// Copies of Saves.db3, in the instance folder.
 const BACKUP_DIR: &str = "SavesBackup";
 const KEEP_BACKUPS: usize = 20;
 
@@ -21,6 +20,12 @@ const KEEP_BACKUPS: usize = 20;
 fn temp_path(path: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
+    // file systems stop at 255
+    if name.len() > 200 {
+        name = Path::new("long")
+            .with_extension(path.extension().unwrap_or_default())
+            .into();
+    }
     name.push(format!(
         ".{}-{}.tmp",
         std::process::id(),
@@ -30,30 +35,34 @@ fn temp_path(path: &Path) -> PathBuf {
 }
 
 /// True for a name `temp_path` gives: `<file>.<pid>-<n>.tmp`.
-fn is_temp_name(name: &str) -> bool {
+pub(crate) fn is_temp_name(name: &str) -> bool {
     let Some((file, id)) = name.strip_suffix(".tmp").and_then(|rest| rest.rsplit_once('.')) else {
         return false;
     };
     let Some((pid, n)) = id.split_once('-') else {
         return false;
     };
-    ATOMIC_FILES.contains(&file)
+    (ATOMIC_FILES.contains(&file) || has_extension(Path::new(file), &ATOMIC_EXTENSIONS))
         && [pid, n]
             .iter()
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Files written by write_atomic; only their temps are removed.
-const ATOMIC_FILES: [&str; 8] = [
-    "instances.json",
+const ATOMIC_FILES: [&str; 10] = [
+    INSTANCE_LIST,
     "instances.json.bak",
     "settings.json",
-    "Saves.db3",
+    SAVES_DB,
     "version.json",
+    "Config.ini",
+    "box.def",
     crate::guard::INSTANCE_ROOTS,
     "session",
     "session-dev",
 ];
+/// The same for charts and their images.
+const ATOMIC_EXTENSIONS: [&str; 4] = ["tja", "png", "jpg", "webp"];
 
 /// How old a temporary file of `write_atomic` must be before it is taken for a leftover.
 const STALE_TEMP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
@@ -74,14 +83,26 @@ pub fn remove_stale_temps(dir: &Path) {
     }
 }
 
-/// Write to a temp file, sync, rename over `path`.
+/// Write to a temp file, sync, rename over `path`, or over what it links to.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let linked = path.is_symlink().then(|| fs::canonicalize(path).ok()).flatten();
+    let path = linked.as_deref().unwrap_or(path);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {}", parent.display(), e))?;
+    }
+    let old = fs::metadata(path).ok().map(|meta| meta.permissions());
+    // a rename would replace it on Linux and macOS
+    if old.as_ref().is_some_and(fs::Permissions::readonly) {
+        return Err(format!("Could not write {}: permission denied", path.display()));
     }
     let tmp = temp_path(path);
     let written = fs::File::create(&tmp)
         .and_then(|mut file| {
+            #[cfg(unix)]
+            if let Some(old) = old {
+                // not possible on every file system
+                let _ = file.set_permissions(old);
+            }
             file.write_all(bytes)?;
             file.sync_all()
         })
@@ -92,24 +113,15 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Writes one of the Hub's settings files (the instance list, or the preferences) into
-/// `config_dir`. Blocking: call it off the UI thread.
-pub fn write_settings_file(config_dir: &Path, name: &str, contents: &str) -> Result<()> {
-    if !SETTINGS_FILES.contains(&name) {
-        return Err(format!("Refusing to write {}", name).into());
-    }
-    serde_json::from_str::<serde_json::Value>(contents).map_err(|e| format!("{} is not valid JSON: {}", name, e))?;
-    let path = config_dir.join(name);
-    if name == INSTANCE_LIST {
-        keep_backup(&path);
-    }
-    Ok(write_atomic(&path, contents.as_bytes())?)
+/// Writes the instance list into `config_dir`, keeping a copy of the previous one. Blocking.
+pub(crate) fn write_instance_list(config_dir: &Path, contents: &str) -> Result<(), String> {
+    let path = config_dir.join(INSTANCE_LIST);
+    keep_backup(&path);
+    write_atomic(&path, contents.as_bytes())
 }
 
-pub(crate) const INSTANCE_LIST: &str = "instances.json";
-
 /// Where the previous instance list is kept.
-fn backup_path(path: &Path) -> PathBuf {
+pub(crate) fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".bak");
     path.with_file_name(name)
@@ -125,20 +137,27 @@ fn keep_backup(path: &Path) {
     }
 }
 
-/// version.json in an instance folder, which Hub versions before 0.2 read.
-pub async fn write_version_json(
-    guard: &Guard,
-    instance_dir: &Path,
-    version: Option<String>,
-    build: String,
-) -> Result<()> {
-    let dir = guard.instance_dir(instance_dir)?;
-    let text = serde_json::json!({ "version": version, "build": build }).to_string();
-    Ok(blocking(move || write_atomic(&dir.join("version.json"), text.as_bytes())).await?)
+/// Writes version.json into an instance folder. A failure is only logged.
+// read when the game binary has no readable version; marks the folder as the Hub's
+pub async fn write_version_json(guard: &Guard, instance_dir: &Path, version: Option<String>, build: HubOs) {
+    let written = async {
+        let dir = guard.instance_dir(instance_dir)?;
+        let text = serde_json::json!({ "version": version, "build": build.as_str() }).to_string();
+        blocking(move || write_atomic(&dir.join("version.json"), text.as_bytes())).await
+    };
+    if let Err(e) = written.await {
+        log::error!("Failed to write version.json: {e}");
+    }
+}
+
+/// Name of the copy of Saves.db3 taken before a change, in local time.
+fn backup_name() -> String {
+    let now = jiff::ZonedDateTime::now();
+    format!("Saves-{}-{:03}.db3", now.strftime("%Y%m%d-%H%M%S"), now.millisecond())
 }
 
 /// `Saves-YYYYMMDD-HHMMSS-mmm.db3`, the name of a save backup.
-pub fn is_backup_name(name: &str) -> bool {
+fn is_backup_name(name: &str) -> bool {
     let Some(stamp) = name.strip_prefix("Saves-").and_then(|n| n.strip_suffix(".db3")) else {
         return false;
     };
@@ -176,42 +195,22 @@ fn replace_saves(instance: &Path, backup_name: &str, bytes: &[u8]) -> Result<(),
     write_atomic(&db, bytes)
 }
 
-/// Every SQLite database starts with these bytes.
-const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
-
-fn is_sqlite_database(bytes: &[u8]) -> bool {
-    bytes.starts_with(SQLITE_HEADER)
-}
-
-/// Replaces an instance's Saves.db3 with `bytes`, keeping a copy of the current one as
-/// `backup` in SavesBackup. Refused while the game the Hub started there runs.
-pub async fn write_saves(
-    guard: &Guard,
-    games: &crate::game::RunningGames,
-    instance_dir: &Path,
-    backup: &str,
-    bytes: Vec<u8>,
-) -> Result<()> {
-    if !is_backup_name(backup) {
-        return Err("No valid backup name given".into());
-    }
-    if !is_sqlite_database(&bytes) {
+/// Replaces the Saves.db3 of the instance folder `dir` with `bytes`, keeping a copy of the
+/// current one in SavesBackup. Refused while the game the Hub started there runs.
+pub(crate) async fn write_saves(games: &crate::game::RunningGames, dir: PathBuf, bytes: Vec<u8>) -> Result<()> {
+    if !bytes.starts_with(b"SQLite format 3\0") {
         return Err("The save database is not an SQLite database".into());
     }
-    let dir = guard.instance_dir(instance_dir)?;
-    // The game would write its own copy back on exit, undoing this one
+    // the game writes its own copy back on exit
     if games.is_running(&dir) {
         return Err("OpenTaiko is running in this instance; close it before changing its saves".into());
     }
-    let backup = backup.to_string();
-    Ok(blocking(move || replace_saves(&dir, &backup, &bytes)).await?)
+    blocking(move || replace_saves(&dir, &backup_name(), &bytes)).await
 }
 
 /// Writes an exported save (JSON) to the path the user chose in a save dialog.
 pub async fn export_save(path: PathBuf, contents: String) -> Result<()> {
-    serde_json::from_str::<serde_json::Value>(&contents)
-        .map_err(|e| format!("The exported save is not valid JSON: {}", e))?;
-    Ok(blocking(move || write_atomic(&path, contents.as_bytes())).await?)
+    blocking(move || write_atomic(&path, contents.as_bytes())).await
 }
 
 #[cfg(test)]
@@ -265,8 +264,12 @@ mod tests {
             "Saves.db3.tmp",
             "Saves.db3.12-x.tmp",
             "a.1-2.tmp.bak",
+            "mine.txt.12-3.tmp",
         ] {
             assert!(!is_temp_name(name), "{name}");
+        }
+        for name in ["song.TJA.12-3.tmp", "box.def.1-2.tmp", "default.png.1-2.tmp"] {
+            assert!(is_temp_name(name), "{name}");
         }
         let left = tmp.path().join("Saves.db3.4321-7.tmp");
         for path in [&file, &temp, &left, &tmp.path().join("notes.tmp")] {
@@ -291,8 +294,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("mine.optksave");
         fs::write(&file, r#"{"old":true}"#).unwrap();
-        assert!(export_save(file.clone(), "{not json".into()).await.is_err());
-        assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"old":true}"#);
         export_save(file.clone(), r#"{"new":1}"#.into()).await.unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"new":1}"#);
         let names: Vec<_> = fs::read_dir(tmp.path())
@@ -302,12 +303,64 @@ mod tests {
         assert_eq!(names, ["mine.optksave"]);
     }
 
+    #[tokio::test]
+    async fn only_an_sqlite_database_is_written_as_saves() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(SAVES_DB), "current").unwrap();
+        for bytes in [&b"PK\x03\x04zip"[..], b"SQLite format 3", b""] {
+            let games = crate::game::RunningGames::default();
+            assert!(write_saves(&games, tmp.path().into(), bytes.into()).await.is_err());
+        }
+        assert_eq!(fs::read(tmp.path().join(SAVES_DB)).unwrap(), b"current");
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn only_an_sqlite_database_is_written_as_saves() {
-        assert!(is_sqlite_database(b"SQLite format 3\0\x10\x00rest"));
-        assert!(!is_sqlite_database(b"PK\x03\x04zip"));
-        assert!(!is_sqlite_database(b"SQLite format 3"));
-        assert!(!is_sqlite_database(b""));
+    fn a_replaced_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("Config.ini");
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o660)).unwrap();
+        write_atomic(&file, b"new").unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o660);
+    }
+
+    #[test]
+    fn a_file_with_the_longest_name_is_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(format!("{}.tja", "a".repeat(251)));
+        write_atomic(&file, b"one").unwrap();
+        write_atomic(&file, b"two").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"two");
+        assert!(is_temp_name(&temp_path(&file).file_name().unwrap().to_string_lossy()));
+    }
+
+    #[test]
+    fn a_read_only_file_is_not_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("Config.ini");
+        fs::write(&file, "old").unwrap();
+        let writable = fs::metadata(&file).unwrap().permissions();
+        let mut locked = writable.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&file, locked).unwrap();
+        assert!(write_atomic(&file, b"new").is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        fs::set_permissions(&file, writable).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_written_through() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, link) = (tmp.path().join("real.ini"), tmp.path().join("Config.ini"));
+        fs::write(&file, "old").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(&file).unwrap(), b"new");
     }
 
     #[test]
@@ -325,7 +378,7 @@ mod tests {
 
     #[test]
     fn only_backup_names_the_hub_gives_are_accepted() {
-        assert!(is_backup_name("Saves-20261019-142501-007.db3"));
+        assert!(is_backup_name("Saves-20261019-142501-007.db3") && is_backup_name(&backup_name()));
         assert!(!is_backup_name("Saves-20261019-142501.db3"));
         assert!(!is_backup_name("Saves-2026101x-142501-007.db3"));
         assert!(!is_backup_name("../Saves-20261019-142501-007.db3"));
@@ -350,7 +403,6 @@ mod tests {
             fs::read(backups.join("Saves-20261019-142501-007.db3")).unwrap(),
             b"current"
         );
-        // The oldest went, the newest stayed, and other files are left alone
         assert!(!backups.join("Saves-20250101-000000-000.db3").exists());
         assert!(backups.join("Saves-20250101-000000-001.db3").exists());
         assert!(backups.join("mine.txt").exists());

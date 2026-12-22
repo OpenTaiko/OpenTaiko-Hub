@@ -1,22 +1,23 @@
-//! Pure path rules: catalog path checks, build target, build folder length.
+//! Catalog path checks and the build target.
 
 use crate::types::HubOs;
 
 /// Shared Songs library folder, inside the Hub's root.
 pub const SONGS_DIR: &str = "Songs";
-/// Scratch folder, inside the Hub's root.
-pub const TMP_DIR: &str = "tmp";
-/// Pre-0.2 single-instance game folder, adopted as the first instance on upgrade.
-pub const LEGACY_INSTANCE_DIR: &str = "OpenTaiko";
 
 /// A relative path from a remote catalog, safe to join onto a folder on disk: not empty,
 /// no drive letter, no leading slash, no ".." step.
+// percent-encoded dots and separators: a url would read them as such
 pub fn is_plain_rel_path(p: &str) -> bool {
     let b = p.as_bytes();
     if b.is_empty() || b[0] == b'/' || b[0] == b'\\' {
         return false;
     }
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return false;
+    }
+    let lower = p.to_ascii_lowercase();
+    if ["%2e", "%2f", "%5c"].iter().any(|code| lower.contains(code)) || p.contains(['\t', '\n', '\r']) {
         return false;
     }
     !p.split(['\\', '/']).any(|part| part == "..")
@@ -84,25 +85,6 @@ impl BuildTarget {
     }
 }
 
-/// Deepest path the game's source tree reaches below its own root, with headroom.
-pub const BUILD_TREE_DEPTH: usize = 160;
-/// Windows refuses longer paths unless long paths are enabled.
-pub const WINDOWS_MAX_PATH: usize = 259;
-
-fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-
-/// True when the game's source tree fits below `build_dir` (always true off Windows).
-pub fn build_path_fits(os: HubOs, build_dir: &str) -> bool {
-    os != HubOs::Win || utf16_len(build_dir) + 1 + BUILD_TREE_DEPTH <= WINDOWS_MAX_PATH
-}
-
-/// True when `fallback` is worth using over `preferred` for a build folder.
-pub fn is_shorter_build_path(preferred: &str, fallback: &str) -> bool {
-    utf16_len(fallback) < utf16_len(preferred)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +107,37 @@ mod tests {
         assert!(!is_plain_rel_path("c:x"));
     }
 
+    // the url crate reads these as ".." and leaves the branch, the server decodes the rest
+    #[test]
+    fn refuses_percent_encoded_dots_and_separators() {
+        let main = "https://raw.githubusercontent.com/OpenTaiko/OpenTaiko-Soundtrack/main/";
+        for dots in ["%2e%2e", "%2E%2e", ".%2e", "%2E."] {
+            let path = format!("{dots}/0123456/x.tja");
+            let url = url::Url::parse(&format!("{main}{path}")).unwrap();
+            assert!(!url.as_str().starts_with(main), "{url}");
+            assert!(!is_plain_rel_path(&path), "{path}");
+        }
+        for path in [
+            "Pop/%2e/x.tja",
+            "Pop%2f..%2fx",
+            "Pop%5C..%5Cx",
+            "%2Fetc/passwd",
+            ".\t./x.tja",
+        ] {
+            assert!(!is_plain_rel_path(path), "{path}");
+        }
+        // names with a plain %
+        for path in [
+            "01 Pop\\100% Love\\song.tja",
+            "50%/x.tja",
+            "%/x",
+            "2%20off/x.tja",
+            "100%25/x.tja",
+        ] {
+            assert!(is_plain_rel_path(path), "{path}");
+        }
+    }
+
     #[test]
     fn names_the_build_target_like_releases_and_dotnet_do() {
         let t = BuildTarget::new(HubOs::Linux, HubArch::X64);
@@ -138,23 +151,5 @@ mod tests {
             ("Mac.arm64.zip", "osx-arm64")
         );
         assert_eq!(BuildTarget::new(HubOs::Win, HubArch::X64).rid, "win-x64");
-    }
-
-    #[test]
-    fn only_windows_limits_the_build_folder_length() {
-        let short = "C:\\Hub\\tmp\\ab12cd34";
-        let long = format!("C:\\{}", "x".repeat(120));
-        assert!(build_path_fits(HubOs::Win, short));
-        assert!(!build_path_fits(HubOs::Win, &long));
-        assert!(build_path_fits(HubOs::Linux, &long));
-        // 259 = path + separator + 160
-        assert!(build_path_fits(HubOs::Win, &"x".repeat(98)));
-        assert!(!build_path_fits(HubOs::Win, &"x".repeat(99)));
-    }
-
-    #[test]
-    fn prefers_a_strictly_shorter_fallback() {
-        assert!(is_shorter_build_path("C:\\long\\path", "C:\\t"));
-        assert!(!is_shorter_build_path("C:\\t", "C:\\t"));
     }
 }

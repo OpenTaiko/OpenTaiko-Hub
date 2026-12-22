@@ -17,7 +17,15 @@ tokio.workspace = true
 tokio-util.workspace = true
 reqwest.workspace = true
 dirs.workspace = true
-zip = "4.2.0"
+# no encryption or zstd; a chart archive may use any of these
+zip = { version = "4.2.0", default-features = false, features = [
+    "deflate-flate2-zlib-rs",
+    "deflate64",
+    "bzip2",
+    "lzma-static",
+    "xz",
+    "ppmd",
+] }
 pelite = "0.10"
 md-5 = "0.10"
 sha1 = "0.10"

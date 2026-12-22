@@ -1,27 +1,18 @@
-// Which folders the Hub writes to, deletes in, or launches from.
+// folders the Hub may write to, delete in, or launch from
 //
-// Every operation that writes, deletes or launches something checks its paths against
-// the folders the Hub manages: the Hub root's Songs, tmp and OpenTaiko folders, the
-// settings folder, the build folders it names, and its instances. A path read from a
-// damaged instance list, a catalog or an archive cannot reach anything else.
-//
-// Which instance folders are the Hub's is decided by its own list in the private folder
-// (instance-roots.json), written only when the Hub creates a folder or the user picks
-// one. The instance list in the settings folder only narrows it down.
+// which instance folders are the Hub's: its own list (instance-roots.json), narrowed by instances.json
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::library::blocking;
 use crate::paths::HubPaths;
+use crate::writes::{backup_path, INSTANCE_LIST};
 use crate::Result;
 
-/// The instance list in the app config folder (instances.rs).
-const INSTANCE_REGISTRY: &str = "instances.json";
-
-/// Instance folders the Hub created, or the user picked, kept in the private folder in
-/// the same shape as the instance list.
+/// Instance folders the Hub created, or the user picked, in the shape of the instance list.
 pub const INSTANCE_ROOTS: &str = "instance-roots.json";
 
 /// Folders of the Hub root the Hub works in. The root itself is not managed: on Windows
@@ -57,76 +48,45 @@ fn spellings_of(root: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-/// The instance folders a list names, or `None` when it is missing or cannot be read.
-fn read_instances(registry: &Path) -> Option<Vec<PathBuf>> {
-    let text = std::fs::read_to_string(registry).ok()?;
-    let json = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+/// The paths of `key` in an instance list; `None` when it is missing or cannot be read.
+pub(crate) fn listed_paths(file: &Path, key: &str) -> Option<Vec<PathBuf>> {
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let list = json.get(key).and_then(|list| list.as_array());
     Some(
-        json.get("instances")
-            .and_then(|list| list.as_array())
-            .map(|list| {
-                list.iter()
-                    .filter_map(|inst| inst.get("path")?.as_str())
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                    .collect()
-            })
-            .unwrap_or_default(),
+        list.into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("path")?.as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .collect(),
     )
 }
 
-#[cfg(test)]
-fn registered_instances(registry: &Path) -> Vec<PathBuf> {
-    read_instances(registry).unwrap_or_default()
+fn read_instances(file: &Path) -> Option<Vec<PathBuf>> {
+    listed_paths(file, "instances")
 }
 
-/// The instance list, or the copy writes.rs keeps of it when it cannot be read: the
-/// instance registry falls back on that copy too.
+/// The instance list, or its copy when it cannot be read.
 fn listed_instances(config: &Path) -> Option<Vec<PathBuf>> {
-    read_instances(&config.join(INSTANCE_REGISTRY))
-        .or_else(|| read_instances(&config.join(format!("{INSTANCE_REGISTRY}.bak"))))
+    let list = config.join(INSTANCE_LIST);
+    read_instances(&list).or_else(|| read_instances(&backup_path(&list)))
 }
 
-/// The folder holding the Hub's own records (the instance folders it allows, the session
-/// state): `<app local data>.private`, beside the app local data folder rather than in it.
-/// On macOS the app local data folder is the config folder.
+/// `<app local data>.private`, holding the instance folders allowed and the session state.
+// beside the app folder: on macOS that is the config folder
 pub(crate) fn private_dir_for(local_data: &Path) -> Option<PathBuf> {
     let name = local_data.file_name()?.to_string_lossy();
     Some(local_data.with_file_name(format!("{name}.private")))
 }
 
-/// Where the Hub keeps its list of instance folders, for `local_data`, the app local data
-/// folder. Also used before the app starts, by the relocation of Linux and macOS data.
+/// The Hub's list of instance folders, for the app local data folder `local_data`.
 pub fn roots_file_for(local_data: &Path) -> Option<PathBuf> {
     private_dir_for(local_data).map(|dir| dir.join(INSTANCE_ROOTS))
 }
 
-/// Moves the Hub's own files from where earlier versions kept them, in the app local data
-/// folder (`local_data`) and then in its `private` subfolder, into the private folder, and
-/// removes the session files left there. Before anything reads them: the relocation of
-/// Linux and macOS data rewrites the roots file, and rewrote the old one, which nothing
-/// read any more, while the instances it had moved were refused.
-pub fn move_into_private_dir(local_data: &Path) {
-    let Some(new) = roots_file_for(local_data) else { return };
-    let old_private = local_data.join("private");
-    for old in [old_private.join(INSTANCE_ROOTS), local_data.join(INSTANCE_ROOTS)] {
-        move_roots_file(Some(&old), &new);
-    }
-    for leftover in [
-        old_private.join("session"),
-        old_private.join("session-dev"),
-        local_data.join("session"),
-    ] {
-        let _ = std::fs::remove_file(leftover);
-    }
-    // Only when empty
-    let _ = std::fs::remove_dir(&old_private);
-}
-
-/// A folder of the instance list taken over on the first start of a Hub that keeps its
-/// own: one the Hub made in its folder (`OpenTaiko-<uuid>`, or Hub 0.1's `OpenTaiko`), or
-/// a folder that holds the game and could be attached. A `Config.ini` is not enough: many
-/// programs keep one.
+/// A listed folder accepted the first time the Hub keeps its own list: one it made in its
+/// folder, or one holding the game.
+// Config.ini is not enough: many programs keep one
 fn seedable(paths: &HubPaths, dir: &Path) -> bool {
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let in_root = dir.parent().is_some_and(|parent| {
@@ -157,31 +117,14 @@ fn write_roots(file: &Path, roots: &[PathBuf], pending: &[PathBuf]) -> Result<()
 
 /// Folders of the instance list that could not be reached when it was taken over.
 fn read_pending(file: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
-    };
-    json.get("pending")
-        .and_then(|list| list.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|e| e.get("path")?.as_str())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+    listed_paths(file, "pending").unwrap_or_default()
 }
 
-/// The instance folders the Hub may use, of those `registered` (the instance list) names.
+/// The instance folders allowed this session, of those `registered` (the instance list) names.
 ///
-/// The first time, before the Hub kept a list of its own, the folders the instance list
-/// names are taken over, those `seedable` accepts only. A folder that cannot be reached
-/// then (on a drive not connected) is kept aside, and taken over once it is found holding
-/// the game: it used to be dropped for good. An instance list that cannot be read takes
-/// over nothing and is not recorded, so a later start can still take it over; recording
-/// it as empty cut off every instance.
+/// The first time, the folders of the instance list that `seedable` accepts are recorded.
+/// One not reachable then (a drive not connected) waits in "pending" until found.
+// an unreadable instance list is not recorded: a later start can still take it over
 fn load_roots(file: &Path, registered: Option<&[PathBuf]>, seedable: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     if !file.exists() {
         let Some(registered) = registered else {
@@ -212,9 +155,7 @@ fn load_roots(file: &Path, registered: Option<&[PathBuf]>, seedable: impl Fn(&Pa
             }
         }
     }
-    // Detaching an instance only edits the instance list, so a folder it no longer names
-    // is not allowed this session. Nothing is removed from the file: the instance list
-    // cannot be relied on, for instance after a crash while it was being written.
+    // a detached folder is not allowed, but stays on file: the instance list may be damaged
     match registered {
         Some(registered) => saved
             .into_iter()
@@ -224,35 +165,17 @@ fn load_roots(file: &Path, registered: Option<&[PathBuf]>, seedable: impl Fn(&Pa
     }
 }
 
-/// Moves the roots file from where it was kept before into the private folder. A file
-/// that cannot be moved is copied, so its folders are not taken over again from the instance list.
-fn move_roots_file(old: Option<&Path>, new: &Path) {
-    let Some(old) = old.filter(|old| old.is_file() && !new.exists()) else {
-        return;
-    };
-    let moved = new
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::rename(old, new).or_else(|_| std::fs::copy(old, new).map(|_| ())));
-    if let Err(e) = moved {
-        log::warn!("Could not move {} to {}: {}", old.display(), new.display(), e);
-    }
-}
-
 impl Guard {
     /// Reads the instance folders the Hub may use. Called once at startup, after the
     /// relocation (startup.rs).
     pub fn init(paths: HubPaths) -> Self {
         let mut roots = Vec::new();
         if let Some(file) = paths.roots_file() {
-            move_into_private_dir(&paths.local_data_dir);
             let config = &paths.config_dir;
-            // No list at all is a fresh install: recorded as no instances at once
+            // no list at all: a fresh install, recorded as no instances
             let listed = listed_instances(config);
-            let fresh = listed.is_none()
-                && ![INSTANCE_REGISTRY.to_string(), format!("{INSTANCE_REGISTRY}.bak")]
-                    .iter()
-                    .any(|name| config.join(name).exists());
+            let list = config.join(INSTANCE_LIST);
+            let fresh = listed.is_none() && !list.exists() && !backup_path(&list).exists();
             let registered = if fresh { Some(Vec::new()) } else { listed };
             roots = load_roots(&file, registered.as_deref(), |dir| seedable(&paths, dir));
         }
@@ -303,8 +226,7 @@ impl Guard {
             .paths
             .roots_file()
             .ok_or("The Hub's data folder could not be resolved")?;
-        // Held from reading the file to writing it: an attach and a create at the same
-        // time each wrote the file as they had read it, and one of the two folders was lost
+        // held from reading the file to writing it
         let mut roots = self.0.roots.lock().unwrap_or_else(|e| e.into_inner());
         add_root_in(&file, dir)?;
         if !roots.iter().any(|p| same_path(p, dir)) {
@@ -314,8 +236,7 @@ impl Guard {
     }
 }
 
-/// Records `dir` in the roots `file`. A damaged file is left as it is: read as empty, it
-/// was written over with this one folder, and every instance it recorded was lost.
+/// Records `dir` in the roots `file`; a damaged file is never written over.
 fn add_root_in(file: &Path, dir: &Path) -> Result<(), String> {
     let mut saved = match read_instances(file) {
         Some(saved) => saved,
@@ -358,8 +279,7 @@ impl Guard {
             .root_spellings()
             .into_iter()
             .any(|root| same_path(&root.join("OpenTaiko"), &dir));
-        // Compared outside the lock: comparing reads the disk, which an instance on a
-        // network drive that went away can hold up for a long time
+        // outside the lock: comparing reads the disk
         let attached = self.instance_roots().iter().any(|root| same_path(root, &dir));
         if legacy || attached {
             Ok(dir)
@@ -368,9 +288,8 @@ impl Guard {
         }
     }
 
-    /// A Songs folder the library operations may change: the Hub's shared library, or the
-    /// Songs folder of one of its instances. A chart archive imported into a build folder
-    /// would put its files where the compiler reads them.
+    /// A Songs folder the library operations may change: the shared library, or the Songs
+    /// folder of one of the instances.
     pub fn songs_dir(&self, raw: impl AsRef<Path>) -> Result<PathBuf> {
         let dir = self.checked(raw)?;
         let shared = self
@@ -387,24 +306,6 @@ impl Guard {
         } else {
             Err(format!("{} is not one of the Hub's Songs folders", dir.display()).into())
         }
-    }
-
-    /// The source folder of an experimental build: `s` inside a build folder the Hub
-    /// named, in its own tmp folder or in the system temp folder, holding the game's
-    /// project.
-    pub fn build_source_dir(&self, raw: impl AsRef<Path>) -> Result<PathBuf> {
-        let src = self.checked(raw)?;
-        let build = src.parent().filter(|_| src.file_name().is_some_and(|n| n == "s"));
-        let name = build.and_then(|b| b.file_name()).and_then(|n| n.to_str()).unwrap_or("");
-        let container = build.and_then(Path::parent);
-        let in_hub_tmp = name.len() == 8
-            && is_hex(name)
-            && container.is_some_and(|c| self.root_spellings().iter().any(|root| same_path(&root.join("tmp"), c)));
-        let in_system_temp = is_build_dir_name(name) && container.is_some_and(|c| same_path(&std::env::temp_dir(), c));
-        if !(in_hub_tmp || in_system_temp) || !src.join("OpenTaiko").join("OpenTaiko.csproj").is_file() {
-            return Err(format!("Refusing to build in {}", src.display()).into());
-        }
-        Ok(src)
     }
 
     /// A temporary folder the Hub named: one in its own tmp folder, or a build folder in
@@ -436,20 +337,17 @@ impl Guard {
         Ok(dir.to_path_buf())
     }
 
-    /// Creates the folder of a new instance in the Hub root and registers it. The name
-    /// must look like one the Hub gives (`OpenTaiko-<uuid>`).
-    pub async fn create_instance_dir(&self, folder_name: &str) -> Result<PathBuf> {
-        if !folder_name.strip_prefix("OpenTaiko-").is_some_and(is_uuid) {
-            return Err(format!("Refusing an unexpected instance name: {}", folder_name).into());
-        }
-        let dir = self.0.paths.require_root()?.join(folder_name);
+    /// Creates the folder of a new instance (`OpenTaiko-<uuid>`) in the Hub root and registers it.
+    pub async fn create_instance_dir(&self) -> Result<PathBuf> {
+        let name = format!("OpenTaiko-{}", uuid::Uuid::new_v4());
+        let dir = self.0.paths.require_root()?.join(name);
         let guard = self.clone();
-        Ok(crate::library::blocking(move || {
+        blocking(move || {
             std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
             guard.remember_root(&dir)?;
-            Ok(dir)
+            Ok::<_, String>(dir)
         })
-        .await?)
+        .await
     }
 }
 
@@ -512,7 +410,7 @@ pub enum PickKind {
 }
 
 impl PickKind {
-    /// Extensions the dialog filter offers, and that a picked file must have.
+    /// Extensions the dialog filter offers.
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
             PickKind::Image => &["png", "jpg", "jpeg", "webp"],
@@ -525,20 +423,10 @@ impl PickKind {
 /// Extension of an exported save (`export_save` in writes.rs).
 pub const EXPORT_SAVE_EXTENSION: &str = "optksave";
 
-fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+pub(crate) fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| extensions.iter().any(|x| x.eq_ignore_ascii_case(e)))
-}
-
-/// Checks a file picked in a dialog: a name typed into the dialog is not held to its
-/// filter.
-pub fn check_picked(path: &Path, kind: PickKind) -> Result<PathBuf> {
-    if has_extension(path, kind.extensions()) && path.is_file() {
-        Ok(path.to_path_buf())
-    } else {
-        Err(format!("{} cannot be used here", path.display()).into())
-    }
 }
 
 /// Exported saves are small; a larger file is not one.
@@ -546,8 +434,7 @@ const MAX_SAVE_FILE: u64 = 16 * 1024 * 1024;
 
 /// Reads an exported save the user picked, as text.
 pub async fn read_save_file(path: PathBuf) -> Result<String> {
-    let path = check_picked(&path, PickKind::Save)?;
-    Ok(crate::library::blocking(move || {
+    blocking(move || {
         let size = std::fs::metadata(&path)
             .map_err(|e| format!("Could not read {}: {}", path.display(), e))?
             .len();
@@ -557,11 +444,10 @@ pub async fn read_save_file(path: PathBuf) -> Result<String> {
         let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {}", path.display(), e))?;
         Ok(save_text(&bytes))
     })
-    .await?)
+    .await
 }
 
-/// A save file's text: without a byte order mark, which editors add and JSON does not
-/// allow, and with invalid bytes replaced rather than failing on an untranslated error.
+/// A save file's text, without the byte order mark editors add.
 fn save_text(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     String::from_utf8_lossy(bytes).into_owned()
@@ -593,7 +479,7 @@ fn is_plain_absolute(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-fn is_hex(s: &str) -> bool {
+pub(crate) fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -656,11 +542,9 @@ fn is_old_hub_tmp_name(name: &str) -> bool {
 /// Archives Hub 0.2 downloaded into its temporary folders.
 const OLD_HUB_ARCHIVES: [&str; 3] = ["OpenTaiko.zip", "src.zip", "skin.zip"];
 
-/// What Hub 0.2 left in ~/Documents/tmp on Linux and macOS. That folder may be the user's
-/// own, where a name alone also matched folders such as `20240101`, so a folder there must
-/// also hold something of the Hub's (the archives it downloaded, an extracted release
-/// `OpenTaiko…`, the folders of a build `s`, `p`, `b`) and nothing else. An empty folder,
-/// or one holding only the user's own archives, used to pass.
+/// What Hub 0.2 left in ~/Documents/tmp on Linux and macOS: a folder holding only what the
+/// Hub puts there (its archives, a release `OpenTaiko…`, the build folders `s`, `p`, `b`).
+// that folder may be the user's own: a name such as 20240101 is not enough
 fn is_old_hub_tmp(dir: &Path) -> bool {
     let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -687,9 +571,8 @@ fn no_more_checks(_: &Path) -> bool {
     true
 }
 
-/// Removes the folders of `dir` older than STALE_TMP that `name_ok` accepts and then
-/// `content_ok`. The name is looked at first: the system temp folder holds thousands of
-/// entries, and each used to be looked up on disk before its name was even read.
+/// Removes the folders of `dir` older than STALE_TMP that `name_ok` and `content_ok` accept.
+// name first: the system temp folder is large
 fn remove_stale_in(dir: &Path, name_ok: fn(&str) -> bool, content_ok: fn(&Path) -> bool, now: SystemTime) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut removed = 0;
@@ -709,14 +592,12 @@ fn remove_stale_in(dir: &Path, name_ok: fn(&str) -> bool, content_ok: fn(&Path) 
     removed
 }
 
-/// What a download left beside the files it was replacing (download.rs), when a crash,
-/// a forced quit or a power cut stopped it: partial files, removed, and old files set
-/// aside, put back when their replacement never arrived. Only files last changed
-/// `before` (this run's start): anything later belongs to a download under way. Symbolic
-/// links are not followed.
+/// Cleans up what a crash left of downloads and file writes in `dir`: partial files are
+/// removed, files set aside are put back when their replacement never arrived.
+// only files changed `before` this run's start; links are not followed
 fn clean_stale_downloads(dir: &Path, before: SystemTime) -> Sweep {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        // A tree that is not there has nothing to sweep; one that cannot be read does
+        // unreadable: swept again at the next start
         return Sweep {
             cleaned: 0,
             complete: !dir.exists(),
@@ -737,8 +618,7 @@ fn clean_stale_downloads(dir: &Path, before: SystemTime) -> Sweep {
             files.push((entry, kind));
         }
     }
-    // Not while a commit is moving files in this process: between its two renames, a file
-    // set aside is not dated yet, and was taken for a leftover
+    // between a commit's two renames, a file set aside is not dated yet
     let _commits = crate::download::commit_lock();
     for (entry, kind) in files {
         let path = entry.path();
@@ -750,7 +630,8 @@ fn clean_stale_downloads(dir: &Path, before: SystemTime) -> Sweep {
                     .and_then(|m| m.modified())
                     .is_ok_and(|modified| modified < before)
         };
-        let outcome = if name.ends_with(crate::download::PART_SUFFIX) && stale() {
+        let partial = name.ends_with(crate::download::PART_SUFFIX) || crate::writes::is_temp_name(&name);
+        let outcome = if partial && stale() {
             Some(std::fs::remove_file(&path))
         } else if let Some(original) = name.strip_suffix(crate::download::OLD_SUFFIX).filter(|_| stale()) {
             let dest = path.with_file_name(original);
@@ -774,30 +655,16 @@ fn clean_stale_downloads(dir: &Path, before: SystemTime) -> Sweep {
     sweep
 }
 
-/// What a sweep of interrupted downloads did: how many files it cleaned up, and whether it
-/// got through everything (a folder it could not read, a file it could not remove or put
-/// back, and it did not).
+/// Files cleaned up, and whether every folder and file could be handled.
 #[derive(Debug, PartialEq)]
 struct Sweep {
     cleaned: usize,
     complete: bool,
 }
 
-/// A download or build stopped by a crash, a forced quit or a power cut never reaches the
-/// cleanup that removes its folder, and one such folder can hold a whole game build.
-/// Anything older than the longest operation the Hub runs is one of those. The age check
-/// leaves alone a folder a second Hub window may still be writing to, and the name check
-/// matters on Linux and macOS, where `tmp` sits in ~/Documents and may be the user's own.
-/// Downloads go straight into the library and the instances (`instances`), where what
-/// such a download leaves is cleaned up as well. `old_tmp` is where Linux and macOS kept
-/// tmp before the Hub had a folder of its own, which nothing would empty any more.
-///
-/// Downloads leave something behind only when the Hub did not end normally: the library
-/// and every instance were otherwise walked file by file at every start, over twenty
-/// thousand entries on a modest install, to find nothing. After such an end,
-/// `deep_before` is this run's start, and what downloads left before it is cleaned up,
-/// however recent: with the 6-hour rule of the temporary folders, a restart soon after a
-/// crash found nothing old enough, and nothing ever swept again.
+/// Removes what a crashed run left: temporary folders older than STALE_TMP and, after a run
+/// that did not end normally, what its downloads left before `deep_before`.
+// old_tmp: where Linux and macOS kept tmp before the Hub had its own folder
 pub fn sweep_leftovers(
     root: Option<PathBuf>,
     instances: Vec<PathBuf>,
@@ -831,8 +698,7 @@ pub fn sweep_leftovers(
             cleaned += sweep.cleaned;
             complete &= sweep.complete;
         }
-        // Only once everything was swept: a drive not connected, or a file held open, is
-        // looked at again at the next start
+        // a drive not connected or a file held open: again at the next start
         if complete {
             SWEEP_OWED.store(false, Ordering::SeqCst);
         }
@@ -845,9 +711,8 @@ pub fn sweep_leftovers(
     }
 }
 
-/// Says, in the private folder, whether the Hub is running: "running" from start to exit,
-/// "stopped" after a normal exit. A development build has its own: it shares the app's
-/// folders with an installed Hub, and may run beside it.
+/// "running" from start to exit, "stopped" after a normal exit.
+// a development build may run beside an installed Hub
 const SESSION_FILE: &str = if cfg!(debug_assertions) {
     "session-dev"
 } else {
@@ -858,8 +723,7 @@ fn session_file(paths: &HubPaths) -> Option<PathBuf> {
     private_dir_for(&paths.local_data_dir).map(|dir| dir.join(SESSION_FILE))
 }
 
-/// Set while a sweep of what the previous run left is owed: until it has run to the end,
-/// the session is not recorded as ended normally, so a close during it does not cancel it.
+/// A sweep of what the previous run left has not finished yet.
 static SWEEP_OWED: AtomicBool = AtomicBool::new(false);
 
 /// Set when closing cut work off (see jobs.rs): what it was writing may be left behind.
@@ -871,22 +735,15 @@ pub fn mark_cut_off() {
 }
 
 impl Guard {
-    /// Records that the Hub is running. True when the previous run did not end normally
-    /// (a crash, a forced quit, a power cut, a close that cut work off), or when no run of
-    /// this version recorded anything.
+    /// Records that the Hub is running. True when the previous run did not end normally.
     pub fn begin_session(&self) -> bool {
         let unclean = session_file(&self.0.paths).is_none_or(|file| begin_session_in(&file));
         SWEEP_OWED.store(unclean, Ordering::SeqCst);
         unclean
     }
 
-    /// Records the exit: a normal one, unless a sweep is still owed, closing cut work off,
-    /// or work is still under way, in which case the session stays "running" and the next
-    /// start sweeps. Called when the app exits, however it exits.
-    ///
-    /// A shutdown, a restart for updates, a logoff (Windows) or Cmd+Q (macOS) end the Hub
-    /// without the close prompt, and were recorded as a normal exit while downloads ran,
-    /// so what they left was never swept.
+    /// Records the exit, however the Hub exits. With leftovers possible the session stays
+    /// "running", so the next start sweeps.
     pub fn end_session(&self, jobs: &crate::jobs::Jobs) {
         if let Some(file) = session_file(&self.0.paths) {
             let leftovers =
@@ -896,7 +753,7 @@ impl Guard {
     }
 
     /// The folders `writes::write_atomic` writes into: the settings folder, the private
-    /// folder, and each instance (its save database and version.json).
+    /// folder, and each instance.
     pub fn atomic_write_dirs(&self) -> Vec<PathBuf> {
         let paths = &self.0.paths;
         let mut dirs: Vec<PathBuf> = [Some(paths.config_dir.clone()), private_dir_for(&paths.local_data_dir)]
@@ -945,9 +802,7 @@ pub(crate) fn test_guard() -> (Guard, tempfile::TempDir) {
     (Guard::with_roots(HubPaths::under(tmp.path()), Vec::new()), tmp)
 }
 
-/// A build folder in the system temp folder for a test, named as the Hub names them, at
-/// random, and removed with the value even when the test fails: named after the process
-/// and removed on its last line, one left by a failed run could fail a later one.
+/// A build folder in the system temp folder for a test; removed with the value.
 #[cfg(test)]
 pub(crate) struct TempBuildDir(pub PathBuf);
 
@@ -1040,47 +895,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_source_folder_of_a_build_the_hub_named_is_built() {
-        let (guard, _hub) = test_guard();
-        let temp = TempBuildDir::new();
-        let build = temp.0.clone();
-        let project = build.join("s").join("OpenTaiko");
-        std::fs::create_dir_all(&project).unwrap();
-        let src = build.join("s");
-
-        // No project in it yet
-        assert!(guard.build_source_dir(&src).is_err());
-        std::fs::write(project.join("OpenTaiko.csproj"), "<Project/>").unwrap();
-        assert!(guard.build_source_dir(&src).is_ok());
-        // Not the `s` folder itself
-        assert!(guard.build_source_dir(&project).is_err());
-
-        // The same layout in a folder the Hub did not name
-        let other = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(other.path().join("s").join("OpenTaiko")).unwrap();
-        std::fs::write(
-            other.path().join("s").join("OpenTaiko").join("OpenTaiko.csproj"),
-            "<Project/>",
-        )
-        .unwrap();
-        guard.allow_for_test(other.path());
-        assert!(guard.build_source_dir(other.path().join("s")).is_err());
-
-        // A build folder in the Hub's own tmp
-        let local = guard
-            .paths()
-            .hub_root
-            .clone()
-            .unwrap()
-            .join("tmp")
-            .join("1a2b3c4d")
-            .join("s");
-        std::fs::create_dir_all(local.join("OpenTaiko")).unwrap();
-        std::fs::write(local.join("OpenTaiko").join("OpenTaiko.csproj"), "<Project/>").unwrap();
-        assert!(guard.build_source_dir(&local).is_ok());
-    }
-
-    #[test]
     fn a_new_build_folder_is_one_the_hub_recognises() {
         let (guard, _hub) = test_guard();
         let dir = guard.new_build_dir().unwrap();
@@ -1138,8 +952,6 @@ mod tests {
         assert!(tmp.path().join("mine").exists());
     }
 
-    // ~/Documents/tmp may be the user's own folder, where a name such as 20240101 is all
-    // hexadecimal digits too
     #[test]
     fn the_old_documents_tmp_loses_only_what_the_hub_left() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1159,7 +971,7 @@ mod tests {
         std::fs::write(dated.join("photo.jpg"), "mine").unwrap();
         let upper = tmp.path().join("CAFEBABE");
         std::fs::create_dir_all(upper.join("s")).unwrap();
-        // Empty, or holding only the user's own archives: these used to go too
+        // empty, or holding only the user's own archives
         let empty = tmp.path().join("20240102");
         std::fs::create_dir_all(&empty).unwrap();
         let backups = tmp.path().join("20240103");
@@ -1176,8 +988,6 @@ mod tests {
         assert!(!hub_build.exists() && !hub_download.exists());
     }
 
-    // A restart soon after a crash is the usual one: what the crash left is minutes old,
-    // and a sweep requiring six hours found nothing, then never ran again
     #[test]
     fn interrupted_downloads_are_cleaned_up_whatever_their_age() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1190,6 +1000,8 @@ mod tests {
         std::fs::write(song.join("song.tja.hubold"), "old").unwrap();
         std::fs::write(song.join("jacket.png.hubold"), "original").unwrap();
         std::fs::write(song.join("notes.part"), "the user's").unwrap();
+        // a chart being written when the run ended
+        std::fs::write(song.join("song.tja.4321-7.tmp"), "half").unwrap();
 
         // Written after this run started: a download under way
         let hour_ago = SystemTime::now() - Duration::from_secs(60 * 60);
@@ -1205,7 +1017,7 @@ mod tests {
         assert_eq!(
             clean_stale_downloads(tmp.path(), started),
             Sweep {
-                cleaned: 3,
+                cleaned: 4,
                 complete: true
             }
         );
@@ -1231,7 +1043,7 @@ mod tests {
         add_root_in(&file, &a).unwrap();
         add_root_in(&file, &b).unwrap();
         add_root_in(&file, &a).unwrap();
-        assert_eq!(registered_instances(&file), vec![a.clone(), b]);
+        assert_eq!(read_instances(&file), Some(vec![a.clone(), b]));
         // Damaged: refused, and left as it is
         std::fs::write(&file, "{ cut short").unwrap();
         assert!(add_root_in(&file, &a).is_err());
@@ -1281,15 +1093,15 @@ mod tests {
     #[test]
     fn instance_paths_are_read_from_the_registry() {
         let tmp = tempfile::tempdir().unwrap();
-        let registry = tmp.path().join(INSTANCE_REGISTRY);
+        let registry = tmp.path().join(INSTANCE_LIST);
         let abs = tmp.path().join("Game");
         let json = serde_json::json!({
             "version": 1,
             "instances": [ { "path": abs }, { "path": "relative/one" }, { "name": "no path" } ]
         });
         std::fs::write(&registry, json.to_string()).unwrap();
-        assert_eq!(registered_instances(&registry), vec![abs]);
-        assert!(registered_instances(&tmp.path().join("absent.json")).is_empty());
+        assert_eq!(read_instances(&registry), Some(vec![abs]));
+        assert_eq!(read_instances(&tmp.path().join("absent.json")), None);
     }
 
     #[test]
@@ -1306,19 +1118,18 @@ mod tests {
         let seedable = |dir: &Path| dir == a || dir == b;
         let page = [a.clone(), b.clone(), tmp.path().to_path_buf()];
         assert_eq!(load_roots(&file, Some(&page), seedable), vec![a.clone(), b.clone()]);
-        assert_eq!(registered_instances(&file), vec![a.clone(), b.clone()]);
+        assert_eq!(read_instances(&file), Some(vec![a.clone(), b.clone()]));
 
         // Later, a folder only the instance list names is not allowed, and one the instance
         // list dropped (a detached instance) is not allowed this session but kept on file
         let page = [a.clone(), c.clone(), tmp.path().to_path_buf()];
         assert_eq!(load_roots(&file, Some(&page), |_: &Path| true), vec![a.clone()]);
-        assert_eq!(registered_instances(&file), vec![a.clone(), b.clone()]);
+        assert_eq!(read_instances(&file), Some(vec![a.clone(), b.clone()]));
 
         // An instance list that cannot be read hides nothing the Hub recorded
         assert_eq!(load_roots(&file, None, |_: &Path| true), vec![a, b]);
     }
 
-    // An instance on a drive not connected at the first start used to be dropped for good
     #[test]
     fn a_folder_not_reachable_at_the_first_start_is_taken_over_once_found() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1347,8 +1158,6 @@ mod tests {
         assert!(read_pending(&file2).is_empty());
     }
 
-    // An instance list can name any folder, and the first start of a Hub keeping its own
-    // list took over every one that held no protected folder
     #[test]
     fn only_a_folder_that_looks_like_an_instance_is_taken_over() {
         let (guard, _hub) = test_guard();
@@ -1392,27 +1201,22 @@ mod tests {
         assert!(guard.instance_dir(game.path()).is_ok());
         // and on later starts
         assert_eq!(
-            registered_instances(&guard.paths().roots_file().unwrap()),
-            vec![game.path().to_path_buf()]
+            read_instances(&guard.paths().roots_file().unwrap()),
+            Some(vec![game.path().to_path_buf()])
         );
     }
 
-    #[test]
-    fn a_new_instance_folder_is_made_in_the_hub_folder() {
+    #[tokio::test]
+    async fn a_new_instance_folder_is_made_in_the_hub_folder() {
         let (guard, _hub) = test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        assert!(runtime.block_on(guard.create_instance_dir("Elsewhere")).is_err());
-        assert!(runtime
-            .block_on(guard.create_instance_dir("OpenTaiko-../../x"))
-            .is_err());
-        let dir = runtime
-            .block_on(guard.create_instance_dir("OpenTaiko-0f8fad5b-d9cb-469f-a165-70867728950e"))
-            .unwrap();
+        let dir = guard.create_instance_dir().await.unwrap();
         assert!(dir.is_dir());
+        assert_eq!(dir.parent(), guard.paths().hub_root.as_deref());
         assert!(guard.instance_dir(&dir).is_ok());
+        // a name later starts take over
+        assert!(seedable(guard.paths(), &dir));
     }
 
-    // Beside the app local data folder, which on macOS is the config folder
     #[test]
     fn the_private_folder_is_beside_the_app_folder() {
         let local = Path::new("/home/u/.local/share/com.opentaiko.hub");
@@ -1424,42 +1228,6 @@ mod tests {
             roots_file_for(local),
             Some(PathBuf::from("/home/u/.local/share/com.opentaiko.hub.private").join(INSTANCE_ROOTS))
         );
-    }
-
-    #[test]
-    fn the_hub_files_move_from_both_earlier_places() {
-        for earlier in ["", "private"] {
-            let tmp = tempfile::tempdir().unwrap();
-            let local = tmp.path().join("com.opentaiko.hub");
-            std::fs::create_dir_all(local.join("private")).unwrap();
-            std::fs::write(local.join(earlier).join(INSTANCE_ROOTS), "{}").unwrap();
-            std::fs::write(local.join("private").join("session"), "running").unwrap();
-            move_into_private_dir(&local);
-            assert_eq!(
-                std::fs::read_to_string(roots_file_for(&local).unwrap()).unwrap(),
-                "{}",
-                "{earlier}"
-            );
-            assert!(!local.join(earlier).join(INSTANCE_ROOTS).exists());
-            assert!(!local.join("private").exists(), "the emptied folder goes");
-        }
-    }
-
-    #[test]
-    fn the_roots_file_moves_into_the_private_folder_once() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (old, new) = (
-            tmp.path().join(INSTANCE_ROOTS),
-            tmp.path().join("private").join(INSTANCE_ROOTS),
-        );
-        std::fs::write(&old, r#"{"instances":[]}"#).unwrap();
-        move_roots_file(Some(&old), &new);
-        assert!(!old.exists());
-        assert_eq!(std::fs::read_to_string(&new).unwrap(), r#"{"instances":[]}"#);
-        // A file already in place is never replaced by an old one
-        std::fs::write(&old, "old").unwrap();
-        move_roots_file(Some(&old), &new);
-        assert_eq!(std::fs::read_to_string(&new).unwrap(), r#"{"instances":[]}"#);
     }
 
     #[test]
@@ -1499,17 +1267,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let game = tmp.path().join("Game");
         let list = serde_json::json!({ "instances": [ { "path": game } ] }).to_string();
-        std::fs::write(tmp.path().join(format!("{INSTANCE_REGISTRY}.bak")), &list).unwrap();
+        std::fs::write(tmp.path().join("instances.json.bak"), &list).unwrap();
         assert!(listed_instances(&tmp.path().join("absent")).is_none());
 
-        std::fs::write(tmp.path().join(INSTANCE_REGISTRY), "{ cut short").unwrap();
+        std::fs::write(tmp.path().join(INSTANCE_LIST), "{ cut short").unwrap();
         assert_eq!(listed_instances(tmp.path()), Some(vec![game.clone()]));
-        std::fs::write(tmp.path().join(INSTANCE_REGISTRY), list.replace("Game", "Other")).unwrap();
+        std::fs::write(tmp.path().join(INSTANCE_LIST), list.replace("Game", "Other")).unwrap();
         assert_eq!(listed_instances(tmp.path()), Some(vec![tmp.path().join("Other")]));
     }
 
     #[test]
-    fn only_folders_the_hub_named_hold_archives_to_extract() {
+    fn only_folders_the_hub_named_are_its_temporary_ones() {
         let (guard, _hub) = test_guard();
         let temp = std::env::temp_dir();
         assert!(guard.is_hub_tmp_dir(&temp.join("otk-1a2b3c4d")));
@@ -1522,33 +1290,15 @@ mod tests {
         assert!(!guard.is_hub_tmp_dir(&root.join("OpenTaiko")));
     }
 
-    #[test]
-    fn a_picked_file_must_have_an_offered_extension() {
-        let images = PickKind::Image.extensions();
-        assert!(has_extension(Path::new("/a/jacket.PNG"), images));
-        assert!(!has_extension(Path::new("/a/OpenTaiko.exe"), images));
-        assert!(!has_extension(Path::new("/a/png"), images));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let (jacket, program) = (tmp.path().join("jacket.png"), tmp.path().join("OpenTaiko.exe"));
-        std::fs::write(&jacket, "x").unwrap();
-        std::fs::write(&program, "x").unwrap();
-        assert!(check_picked(&jacket, PickKind::Image).is_ok());
-        assert!(check_picked(&program, PickKind::Image).is_err());
-        assert!(check_picked(&jacket, PickKind::ChartArchive).is_err());
-        assert!(check_picked(&tmp.path().join("missing.png"), PickKind::Image).is_err());
-    }
-
-    #[test]
-    fn a_picked_save_is_read_when_small_enough() {
+    #[tokio::test]
+    async fn a_picked_save_is_read_when_small_enough() {
         let tmp = tempfile::tempdir().unwrap();
         let save = tmp.path().join("mine.optksave");
         std::fs::write(&save, b"\xEF\xBB\xBF{}").unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        assert_eq!(runtime.block_on(read_save_file(save)).unwrap(), "{}");
+        assert_eq!(read_save_file(save).await.unwrap(), "{}");
         let big = tmp.path().join("big.json");
         std::fs::File::create(&big).unwrap().set_len(MAX_SAVE_FILE + 1).unwrap();
-        assert!(runtime.block_on(read_save_file(big)).is_err());
+        assert!(read_save_file(big).await.is_err());
     }
 
     #[test]

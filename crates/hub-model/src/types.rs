@@ -58,7 +58,7 @@ fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> R
 // ---------------------------------------------------------------------------------------
 
 /// Operating system as game releases name it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HubOs {
     Win,
     Linux,
@@ -143,7 +143,7 @@ impl Course {
 pub type Levels = BTreeMap<Course, f64>;
 
 /// One song of the soundtrack catalog (soundtrack_info.json).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SoundtrackEntry {
     pub unique_id: String,
@@ -151,7 +151,6 @@ pub struct SoundtrackEntry {
     pub tja_folder_path: String,
     /// Every file of the chart, as repository paths.
     pub tja_files_path: Vec<String>,
-    pub tja_genre_folder: String,
     #[serde(rename = "tjaMD5")]
     pub tja_md5: String,
     /// Size in megabytes.
@@ -186,9 +185,8 @@ impl SoundtrackEntry {
 }
 
 /// A catalog song found in the shared library.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LocalSong {
-    #[serde(rename = "chartMD5s")]
     pub chart_md5s: Vec<String>,
     pub chart_relative_path: String,
 }
@@ -229,10 +227,8 @@ pub struct ScannedGenre {
     pub preimage_sha1: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScanResult {
-    pub base_exists: bool,
     pub songs: Vec<ScannedSong>,
     pub genres: Vec<ScannedGenre>,
 }
@@ -318,13 +314,13 @@ pub struct InstanceRegistry {
     pub instances: Vec<Instance>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GitHubAsset {
     pub name: String,
     pub browser_download_url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GitHubRelease {
     pub tag_name: String,
     pub prerelease: bool,
@@ -336,8 +332,7 @@ pub struct GitHubRelease {
 // Hall of Fame and artist databases
 // ---------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HoFScore {
     pub player: String,
     pub status: String,
@@ -347,12 +342,11 @@ pub struct HoFScore {
     pub ok_count: i64,
     pub bad_count: i64,
     pub video_link: Option<String>,
-    pub image_link: Option<String>,
     pub list_points: i64,
     pub rank: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ArtistLinks {
     pub artist: String,
     pub youtube: Option<String>,
@@ -363,7 +357,7 @@ pub struct ArtistLinks {
     pub other: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SongArtists {
     pub artists: Vec<ArtistLinks>,
     pub link: Option<String>,

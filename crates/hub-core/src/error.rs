@@ -5,7 +5,7 @@ use hub_model::errors;
 /// Error text of a cancelled operation.
 pub const CANCELLED: &str = "Cancelled";
 
-/// An error a Hub operation returns. Its text is what the old Hub showed and logged.
+/// An error a Hub operation returns.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// The operation was cancelled (by the user or by closing the Hub).
@@ -49,15 +49,6 @@ impl Error {
         matches!(self, Error::Cancelled)
     }
 
-    /// The HTTP status of a failed request, when the server answered.
-    pub fn http_status(&self) -> Option<u16> {
-        match self {
-            Error::Http { status, .. } => Some(*status),
-            Error::Message(text) => status_in_text(text),
-            Error::Cancelled => None,
-        }
-    }
-
     /// The library path cannot be written into Config.ini (Shift_JIS), see configini.rs.
     pub fn is_songs_path_unstorable(&self) -> bool {
         errors::is_songs_path_unstorable(&self.to_string())
@@ -73,15 +64,6 @@ impl Error {
     }
 }
 
-/// `HTTP 404` or `HTTP error status: 404` in an error text.
-fn status_in_text(text: &str) -> Option<u16> {
-    let at = text.find("HTTP ")? + 5;
-    let rest = &text[at..];
-    let rest = rest.strip_prefix("error status: ").unwrap_or(rest);
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    (digits.len() == 3).then(|| digits.parse().ok()).flatten()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,41 +77,24 @@ mod tests {
 
     #[test]
     fn known_causes_are_recognised() {
-        let key = |text: &str| Error::from(text).cause_key();
-        assert_eq!(key("Download of x failed: HTTP 403"), Some("errors.rate_limited"));
-        assert_eq!(key("HTTP error status: 429"), Some("errors.rate_limited"));
-        assert_eq!(key("HTTP error status: 404"), Some("errors.not_found"));
-        assert_eq!(
-            key("Could not write a: No space left on device"),
-            Some("errors.disk_full")
-        );
-        assert_eq!(key("error sending request for url"), Some("errors.offline"));
-        assert_eq!(key("something else"), None);
-        assert_eq!(
-            Error::Http {
-                status: 404,
-                message: "gone".into()
-            }
-            .cause_key(),
-            Some("errors.not_found")
-        );
-        assert_eq!(
-            Error::Http {
-                status: 429,
-                message: "busy".into()
-            }
-            .cause_key(),
-            Some("errors.rate_limited")
-        );
-        assert_eq!(
-            Error::Http {
-                status: 500,
-                message: "HTTP error status: 500".into()
-            }
-            .cause_key(),
-            None
-        );
-        assert_eq!(Error::Message("HTTP error status: 404".into()).http_status(), Some(404));
+        let http = |status| Error::Http {
+            status,
+            message: "refused".into(),
+        };
+        for (error, key) in [
+            (http(403), Some("errors.rate_limited")),
+            (http(429), Some("errors.rate_limited")),
+            (http(404), Some("errors.not_found")),
+            (http(500), None),
+            (
+                "Could not write a: No space left on device".into(),
+                Some("errors.disk_full"),
+            ),
+            ("error sending request for url".into(), Some("errors.offline")),
+            ("something else".into(), None),
+        ] {
+            assert_eq!(error.cause_key(), key, "{error:?}");
+        }
     }
 
     #[test]

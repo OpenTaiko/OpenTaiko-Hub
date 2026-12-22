@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Task, TestSupportExt as _, Window, assets::IconName, component::h_flex, div, px,
+    Styled as _, Task, TestSupportExt as _, Window, assets::IconName, component::h_flex, div,
 };
 use hub_model::{
     repos::{HUB_REPO, api_url, page_url},
@@ -13,17 +13,12 @@ use hub_model::{
 };
 
 use crate::{
-    components::{
-        button::{ButtonKind, hub_button},
-        card::card,
-        toast::{Toast, push_toast},
-    },
+    components::{ButtonKind, Toast, card, hub_button, icon_button, push_toast},
     i18n::{t, t_args},
     runtime,
-    state::Backend,
+    state::backend,
 };
 
-/// The Hub's own version.
 pub const CURRENT_VERSION: &str = hub_core::paths::VERSION;
 
 /// True when `latest` is a newer version than `current`; compared as versions.
@@ -42,11 +37,11 @@ async fn fetch_latest_hub_version(cache_dir: std::path::PathBuf) -> hub_core::Re
     let bytes = hub_core::download::fetch_cached(&cache_dir, &url, false).await?;
     let raw: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| hub_core::Error::from(format!("Unexpected answer from {url}: {e}")))?;
-    let release = valid_release(&raw).map_err(|e| hub_core::Error::from(e.to_string()))?;
+    let release = valid_release(&raw)?;
     Ok(tag_version(&release.tag_name).to_string())
 }
 
-/// The update check, shown over the Home page.
+/// The update check, shown under the Home overview.
 pub struct HubVersionCheck {
     latest: Option<String>,
     failed: bool,
@@ -64,11 +59,6 @@ impl HubVersionCheck {
         check
     }
 
-    /// The latest version once read.
-    pub fn latest(&self) -> Option<&str> {
-        self.latest.as_deref()
-    }
-
     pub fn outdated(&self) -> bool {
         self.latest
             .as_deref()
@@ -82,20 +72,12 @@ impl HubVersionCheck {
         if cfg!(test) {
             return;
         }
-        let Some(cache) = cx
-            .try_global::<Backend>()
-            .map(|backend| backend.paths.cache_dir.clone())
-        else {
-            return;
-        };
+        let cache = backend(cx).paths.cache_dir.clone();
         self.task = Some(runtime::spawn_on_window(
             window,
             cx,
             fetch_latest_hub_version(cache),
-            |this, out, window, cx| {
-                let out = out.unwrap_or_else(|e| Err(hub_core::Error::from(e.to_string())));
-                this.set_latest(out, window, cx);
-            },
+            |this, out, window, cx| this.set_latest(runtime::settled(out), window, cx),
         ));
     }
 
@@ -123,10 +105,14 @@ impl HubVersionCheck {
             return row
                 .child(t("hub.status.fetch_failed"))
                 .child(
-                    hub_button("hub-version-retry", ButtonKind::Blue, cx)
-                        .icon(IconName::RotateCw)
-                        .label(t("common.retry"))
-                        .on_click(cx.listener(|this, _, window, cx| this.fetch(window, cx))),
+                    icon_button(
+                        "hub-version-retry",
+                        ButtonKind::Blue,
+                        IconName::RotateCw,
+                        "common.retry",
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.fetch(window, cx))),
                 )
                 .into_any_element();
         }
@@ -153,34 +139,23 @@ impl Render for HubVersionCheck {
         let status = self.status(cx);
         // a proper name and the version
         let name: SharedString = format!("OpenTaiko Hub (v{CURRENT_VERSION})").into();
-        div()
+        // at the bottom of the window, or under a longer page
+        h_flex()
             .id("hub-version")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
+            .flex_none()
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .gap_4()
             .child(
                 card(cx)
                     .id("hub-version-number")
-                    .absolute()
-                    .bottom(px(16.))
-                    // 80px rail + 16px gap
-                    .left(px(96.))
                     .p_4()
                     .font_weight(FontWeight::BOLD)
                     .child(name)
                     .test_support(),
             )
-            .child(
-                card(cx)
-                    .id("hub-version-status")
-                    .absolute()
-                    .bottom(px(16.))
-                    .right(px(16.))
-                    .p_4()
-                    .child(status)
-                    .test_support(),
-            )
+            .child(card(cx).id("hub-version-status").p_4().child(status).test_support())
             .test_support()
     }
 }

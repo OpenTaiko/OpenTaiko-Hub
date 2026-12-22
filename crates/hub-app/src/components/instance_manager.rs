@@ -3,59 +3,68 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, Context, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, AsyncWindowContext, Context, Div, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, WeakEntity, Window,
+    TestSupportExt as _, Window,
     assets::IconName,
     component::{
-        Disableable as _, Sizable as _, WindowExt as _, h_flex,
+        Disableable as _, WindowExt as _,
+        dialog::DialogId,
+        h_flex,
         input::{Input, InputEvent, InputState},
-        tooltip::Tooltip,
         v_flex,
     },
-    div,
-    prelude::*,
-    px,
+    div, px,
 };
-use hub_core::{BuildChannel, BuildOption, Instance};
+use hub_core::{BuildOption, Instance};
 
 use crate::{
     activity::ActivityState,
+    browser::open_folder,
     components::{
         badge::{BadgeTone, badge},
         build_picker::open_build_picker,
-        button::{ButtonKind, hub_button},
+        button::{ButtonKind, hub_button, icon_button},
         card::divider,
-        instance_bar::{channel_badge, open_instance_folder},
-        toast::{push_toast, toast_success},
+        hub_dialog,
+        instance_bar::channel_badge,
+        table_card, table_header, table_row, tip,
+        toast::{Toast, show_toast},
     },
     errors::error_toast,
-    i18n::{LocaleFonts as _, t, t_args},
-    instances::InstanceStore,
+    i18n::{t, t_args},
+    instances::{InstanceStore, log_unsaved},
     runtime,
     theme::HubThemeExt as _,
 };
 
-/// Opens the instance manager over the window.
+/// Columns: title key and width; None shares the room left.
+const COLUMNS: [(Option<&str>, Option<f32>); 6] = [
+    (None, Some(136.)),
+    (Some("instances.col.name"), None),
+    (Some("instances.col.channel"), Some(120.)),
+    (Some("instances.col.version"), Some(96.)),
+    (Some("instances.col.path"), None),
+    (Some("instances.col.actions"), Some(112.)),
+];
+
+/// Box of a header or row cell.
+fn cell(column: usize) -> Div {
+    let cell = h_flex().px_3();
+    match COLUMNS[column].1 {
+        Some(width) => cell.flex_none().w(px(width)),
+        None => cell.flex_1().min_w_0(),
+    }
+}
+
 pub fn open_instance_manager(window: &mut Window, cx: &mut App) -> Entity<InstanceManager> {
     let manager = cx.new(|cx| InstanceManager::new(window, cx));
     let view = manager.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog
-            .locale_fonts()
-            .title(t("instances.title"))
-            .w(px(1000.))
-            .child(view.clone())
+    let id = window.open_dialog(cx, move |dialog, _, cx| {
+        hub_dialog(dialog, t("instances.title"), 1000., cx).child(view.clone())
     });
+    manager.update(cx, |manager, _| manager.dialog_id = Some(id));
     manager
-}
-
-/// The channel an instance gets for a picked build.
-pub fn channel_of(build: &BuildOption) -> BuildChannel {
-    match build {
-        BuildOption::Stable => BuildChannel::Stable,
-        _ => BuildChannel::Experimental,
-    }
 }
 
 /// List of instances with their actions, attach and create.
@@ -64,26 +73,25 @@ pub struct InstanceManager {
     /// instance being renamed, with its field
     renaming: Option<(String, Entity<InputState>, Subscription)>,
     picking_folder: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
+    dialog_id: Option<DialogId>,
+    _changed: Subscription,
 }
 
 impl InstanceManager {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("instances.create_name_placeholder")));
-        let mut subscriptions = Vec::new();
-        if let Some(store) = InstanceStore::try_global(cx) {
-            subscriptions.push(cx.observe(&store, |_, _, cx| cx.notify()));
-        }
+        let changed = cx.observe(&InstanceStore::global(cx), |_, _, cx| cx.notify());
         Self {
             name_input,
             renaming: None,
             picking_folder: None,
-            _subscriptions: subscriptions,
+            dialog_id: None,
+            _changed: changed,
         }
     }
 
-    /// Picks a folder and adds it as an instance (`DoAttach`).
-    pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Picks a folder and adds it as an instance.
+    fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picking_folder.is_some() {
             return;
         }
@@ -92,143 +100,92 @@ impl InstanceManager {
             .set_title(t("instances.attach").to_string())
             .set_parent(window)
             .pick_folder();
-        self.picking_folder = Some(runtime::spawn_on_window(window, cx, pick, |this, out, window, cx| {
+        self.picking_folder = Some(runtime::spawn_on(cx, pick, |this, out, cx| {
             this.picking_folder = None;
             if let Some(folder) = out.ok().flatten() {
-                this.attach_folder(folder.path().to_path_buf(), window, cx);
+                this.attach_folder(folder.path().to_path_buf(), cx);
             }
         }));
     }
 
-    /// Adds `dir` as an instance.
-    pub fn attach_folder(&mut self, dir: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(store) = InstanceStore::try_global(cx) else {
-            return;
-        };
+    fn attach_folder(&mut self, dir: std::path::PathBuf, cx: &mut Context<Self>) {
+        let store = InstanceStore::global(cx);
         let attach = store.update(cx, |store, cx| store.attach(dir, None, cx));
-        cx.spawn_in(
-            window,
-            async move |_: WeakEntity<Self>, cx: &mut AsyncWindowContext| match attach.await {
+        cx.spawn(async move |_, cx| {
+            let toast = match attach.await {
                 Ok(instance) => {
-                    let read = store.update(cx, |store, cx| store.refresh_version(&instance.id, cx));
-                    read.await;
-                    let link = store.update(cx, |store, cx| store.link_global_songs(&instance.id, cx));
-                    link.await;
-                    let message = t_args("instances.success.attached", &[("name", instance.name.into())]);
-                    cx.update(|window, cx| toast_success(window, cx, message)).ok();
+                    store
+                        .update(cx, |store, cx| store.refresh_version(&instance.id, cx))
+                        .await;
+                    store
+                        .update(cx, |store, cx| store.link_global_songs(&instance.id, cx))
+                        .await;
+                    Toast::success(t_args("instances.success.attached", &[("name", instance.name.into())]))
                 }
-                Err(error) => {
-                    cx.update(|window, cx| {
-                        push_toast(window, cx, error_toast("instances.error.attach_failed", &error))
-                    })
-                    .ok();
-                }
-            },
-        )
-        .detach();
-    }
-
-    /// Asks which build to install, then creates the instance (`DoCreate`).
-    pub fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let this = cx.entity().downgrade();
-        // the manager closes after the picker once an instance was created
-        let created = Rc::new(Cell::new(false));
-        let close_after = created.clone();
-        let on_pick = move |build: BuildOption, window: &mut Window, cx: &mut App| {
-            let this = this.clone();
-            let created = created.clone();
-            let Some(store) = InstanceStore::try_global(cx) else {
-                return Task::ready(());
+                Err(error) => error_toast("instances.error.attach_failed", &error),
             };
-            let name = this
-                .upgrade()
-                .map(|this| this.read(cx).name_input.read(cx).value().to_string());
-            let create = store.update(cx, |store, cx| store.create(name, cx));
-            window.spawn(cx, async move |cx: &mut AsyncWindowContext| {
-                let made = match create.await {
-                    Ok(instance) => {
-                        this.update_in(cx, |this, window, cx| {
-                            this.name_input.update(cx, |input, cx| input.set_value("", window, cx));
-                        })
-                        .ok();
-                        let channel = channel_of(&build);
-                        let update = store.update(cx, |store, cx| {
-                            store.update(
-                                &instance.id,
-                                move |inst| {
-                                    inst.channel = Some(channel);
-                                    inst.pending_install = Some(build);
-                                },
-                                cx,
-                            )
-                        });
-                        update.await.map(|_| instance)
-                    }
-                    Err(error) => Err(error),
-                };
-                match made {
-                    Ok(instance) => {
-                        let message = t_args("instances.success.created", &[("name", instance.name.into())]);
-                        cx.update(|window, cx| toast_success(window, cx, message)).ok();
-                        created.set(true);
-                    }
-                    Err(error) => {
-                        cx.update(|window, cx| {
-                            push_toast(window, cx, error_toast("instances.error.create_failed", &error))
-                        })
-                        .ok();
-                    }
-                }
-            })
-        };
-        open_build_picker(window, cx, on_pick, move |window, cx| {
-            if close_after.get() {
-                window.close_dialog(cx);
-            }
-        });
-    }
-
-    /// Removes an instance from the list (`DoDetach`); not while something writes into it.
-    pub fn detach(&mut self, instance: &Instance, window: &mut Window, cx: &mut Context<Self>) {
-        if ActivityState::global(cx)
-            .busy_instance_ids()
-            .contains(instance.id.as_str())
-        {
-            return;
-        }
-        let Some(store) = InstanceStore::try_global(cx) else {
-            return;
-        };
-        let name = instance.name.clone();
-        let detach = store.update(cx, |store, cx| store.detach(&instance.id, cx));
-        cx.spawn_in(
-            window,
-            async move |_: WeakEntity<Self>, cx: &mut AsyncWindowContext| match detach.await {
-                Ok(()) => {
-                    let message = t_args("instances.success.detached", &[("name", name.into())]);
-                    cx.update(|window, cx| toast_success(window, cx, message)).ok();
-                }
-                Err(error) => log::error!("Could not save the instance list: {error}"),
-            },
-        )
-        .detach();
-    }
-
-    fn select(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(store) = InstanceStore::try_global(cx) else {
-            return;
-        };
-        let saved = store.update(cx, |store, cx| store.set_active(id, cx));
-        cx.spawn(async move |_, _| {
-            if let Err(error) = saved.await {
-                log::error!("Could not save the instance list: {error}");
-            }
+            cx.update(|cx| show_toast(cx, toast));
         })
         .detach();
     }
 
+    /// Asks which build to install, then creates the instance.
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name_input = self.name_input.clone();
+        // the manager closes after the picker once an instance was created
+        let created = Rc::new(Cell::new(false));
+        let close_after = created.clone();
+        let dialog_id = self.dialog_id;
+        let on_pick = move |build: BuildOption, window: &mut Window, cx: &mut App| {
+            let created = created.clone();
+            let name_input = name_input.clone();
+            let name = name_input.read(cx).value().to_string();
+            let create = InstanceStore::global(cx).update(cx, |store, cx| store.create(Some(name), build, cx));
+            window.spawn(cx, async move |cx: &mut AsyncWindowContext| {
+                let made = create.await;
+                cx.update(|window, cx| match made {
+                    Ok(instance) => {
+                        name_input.update(cx, |input, cx| input.set_value("", window, cx));
+                        let message = t_args("instances.success.created", &[("name", instance.name.into())]);
+                        show_toast(cx, Toast::success(message));
+                        created.set(true);
+                    }
+                    Err(error) => show_toast(cx, error_toast("instances.error.create_failed", &error)),
+                })
+                .ok();
+            })
+        };
+        open_build_picker(window, cx, on_pick, move |window, cx| {
+            if let Some(id) = dialog_id.filter(|_| close_after.get()) {
+                window.close_dialog_by_id(id, cx);
+            }
+        });
+    }
+
+    /// Removes an instance from the list; not while something writes into it.
+    fn detach(&mut self, instance: &Instance, cx: &mut Context<Self>) {
+        if ActivityState::global(cx).instance_in_use(&instance.id, true) {
+            return;
+        }
+        let name = instance.name.clone();
+        let detach = InstanceStore::global(cx).update(cx, |store, cx| store.detach(&instance.id, cx));
+        cx.spawn(async move |_, cx| match detach.await {
+            Ok(()) => {
+                let message = t_args("instances.success.detached", &[("name", name.into())]);
+                cx.update(|cx| show_toast(cx, Toast::success(message)));
+            }
+            Err(error) => log::error!("Could not save the instance list: {error}"),
+        })
+        .detach();
+    }
+
+    fn select(&mut self, id: &str, cx: &mut Context<Self>) {
+        let saved = InstanceStore::global(cx).update(cx, |store, cx| store.set_active(id, cx));
+        log_unsaved(saved, cx);
+    }
+
     /// Shows a name field in place of the instance's name.
-    pub fn start_rename(&mut self, instance: &Instance, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_rename(&mut self, instance: &Instance, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(instance.name.clone()));
         input.update(cx, |input, cx| input.focus(window, cx));
         let id = instance.id.clone();
@@ -248,38 +205,12 @@ impl InstanceManager {
         };
         let name = input.read(cx).value().to_string();
         cx.notify();
-        let Some(store) = InstanceStore::try_global(cx) else {
-            return;
-        };
+        let store = InstanceStore::global(cx);
         if store.read(cx).get(&renaming).is_some_and(|inst| inst.name == name) {
             return;
         }
         let saved = store.update(cx, |store, cx| store.rename(&renaming, name, cx));
-        cx.spawn(async move |_, _| {
-            if let Err(error) = saved.await {
-                log::error!("Could not save the instance list: {error}");
-            }
-        })
-        .detach();
-    }
-
-    fn header(&self, cx: &Context<Self>) -> AnyElement {
-        let hub = cx.hub_theme();
-        h_flex()
-            .w_full()
-            .px_2()
-            .py_2()
-            .gap_2()
-            .bg(hub.input_bg())
-            .font_weight(gpui_kit::FontWeight::BOLD)
-            .text_sm()
-            .child(div().w(px(100.)))
-            .child(div().flex_1().min_w_0().child(t("instances.col.name")))
-            .child(div().w(px(130.)).child(t("instances.col.channel")))
-            .child(div().w(px(110.)).child(t("instances.col.version")))
-            .child(div().flex_1().min_w_0().child(t("instances.col.path")))
-            .child(div().w(px(130.)).child(t("instances.col.actions")))
-            .into_any_element()
+        log_unsaved(saved, cx);
     }
 
     fn row(
@@ -291,12 +222,10 @@ impl InstanceManager {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let hub = cx.hub_theme();
-        let id = instance.id.clone();
         let select_cell: AnyElement = if active {
             badge(t("instances.active"), BadgeTone::Success, cx).into_any_element()
         } else {
-            let id = id.clone();
+            let id = instance.id.clone();
             hub_button(("instance-select", index), ButtonKind::Blue, cx)
                 .label(t("instances.set_active"))
                 .on_click(cx.listener(move |this, _, _, cx| this.select(&id, cx)))
@@ -308,12 +237,13 @@ impl InstanceManager {
             .filter(|(r, _, _)| *r == instance.id)
             .map(|(_, input, _)| input.clone());
         let name_cell: AnyElement = match renaming {
-            Some(input) => Input::new(&input).small().into_any_element(),
+            Some(input) => Input::new(&input).h(px(28.)).into_any_element(),
             None => {
                 let target = instance.clone();
                 h_flex()
+                    // the name gives way, not the button
+                    .min_w_0()
                     .gap_1()
-                    .items_center()
                     .child(div().min_w_0().truncate().child(instance.name.clone()))
                     .child(
                         hub_button(("instance-rename", index), ButtonKind::Gray, cx)
@@ -326,41 +256,29 @@ impl InstanceManager {
         };
         let (_, channel) = channel_badge(instance);
         let path: SharedString = instance.path.clone().into();
-        let tip = path.clone();
-        let folder = instance.clone();
+        let folder = instance.dir();
         let target = instance.clone();
-        h_flex()
+        table_row(index, cx)
             .id(("instance-row", index))
-            .w_full()
-            .px_2()
-            .py_1()
-            .gap_2()
-            .items_center()
-            .border_b_1()
-            .border_color(hub.row_line())
-            .when(index % 2 == 1, |row| row.bg(hub.row_stripe()))
-            .child(div().w(px(100.)).child(select_cell))
-            .child(div().flex_1().min_w_0().child(name_cell))
-            .child(div().w(px(130.)).child(channel))
-            .child(div().w(px(110.)).child(version.unwrap_or_else(|| "—".to_string())))
+            .py_2()
+            .child(cell(0).child(select_cell))
+            .child(cell(1).child(name_cell))
+            .child(cell(2).child(channel))
+            .child(cell(3).child(version.unwrap_or_else(|| "—".to_string())))
             .child(
-                div()
+                cell(4)
                     .id(("instance-path", index))
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(path)
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                    .child(div().min_w_0().truncate().child(path.clone()))
+                    .tooltip(tip(path)),
             )
             .child(
-                h_flex()
-                    .w(px(130.))
+                cell(5)
                     .gap_1()
                     .child(
                         hub_button(("instance-folder", index), ButtonKind::Blue, cx)
                             .icon(IconName::FolderOpen)
                             .tooltip(t("instances.open_folder"))
-                            .on_click(move |_, _, cx| open_instance_folder(&folder, cx)),
+                            .on_click(move |_, _, cx| open_folder(folder.clone(), cx)),
                     )
                     .child(
                         hub_button(("instance-detach", index), ButtonKind::Gray, cx)
@@ -371,7 +289,7 @@ impl InstanceManager {
                                 t("instances.detach")
                             })
                             .disabled(busy)
-                            .on_click(cx.listener(move |this, _, window, cx| this.detach(&target, window, cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.detach(&target, cx))),
                     ),
             )
             .test_support()
@@ -382,32 +300,23 @@ impl InstanceManager {
 impl Render for InstanceManager {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.hub_theme().text_muted();
-        let (list, active_id, versions) = match InstanceStore::try_global(cx) {
-            Some(store) => {
-                let store = store.read(cx);
-                let versions: Vec<Option<String>> = store
-                    .list()
-                    .iter()
-                    .map(|inst| store.version(&inst.id).map(String::from))
-                    .collect();
-                (store.list().to_vec(), store.active_id().map(String::from), versions)
-            }
-            None => (Vec::new(), None, Vec::new()),
-        };
-        let busy: Vec<bool> = {
-            let ids = ActivityState::global(cx).busy_instance_ids();
-            list.iter().map(|inst| ids.contains(inst.id.as_str())).collect()
-        };
-
+        let store = InstanceStore::global(cx);
+        let list = store.read(cx).list().to_vec();
         let table: AnyElement = if list.is_empty() {
             div().text_color(muted).child(t("instances.none")).into_any_element()
         } else {
-            let mut rows = vec![self.header(cx)];
+            let header = COLUMNS
+                .iter()
+                .enumerate()
+                .map(|(column, (key, _))| cell(column).py_2().children(key.map(t)));
+            let mut table = table_card(cx).child(table_header(cx).children(header));
             for (index, instance) in list.iter().enumerate() {
-                let active = active_id.as_deref() == Some(instance.id.as_str());
-                rows.push(self.row(index, instance, active, versions[index].clone(), busy[index], cx));
+                let active = store.read(cx).active_id() == Some(instance.id.as_str());
+                let version = InstanceStore::version_of(&instance.id, cx);
+                let busy = ActivityState::global(cx).instance_in_use(&instance.id, true);
+                table = table.child(self.row(index, instance, active, version, busy, cx));
             }
-            v_flex().w_full().children(rows).into_any_element()
+            table.into_any_element()
         };
 
         v_flex()
@@ -424,18 +333,26 @@ impl Render for InstanceManager {
                     .items_center()
                     .gap_3()
                     .child(
-                        hub_button("instance-attach", ButtonKind::Blue, cx)
-                            .icon(IconName::FolderPlus)
-                            .label(t("instances.attach"))
-                            .on_click(cx.listener(|this, _, window, cx| this.attach(window, cx))),
+                        icon_button(
+                            "instance-attach",
+                            ButtonKind::Blue,
+                            IconName::FolderPlus,
+                            "instances.attach",
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.attach(window, cx))),
                     )
                     .child(div().opacity(0.5).child("|"))
-                    .child(div().w(px(260.)).child(Input::new(&self.name_input).small()))
+                    .child(div().w(px(260.)).child(Input::new(&self.name_input).h(px(39.))))
                     .child(
-                        hub_button("instance-create", ButtonKind::Green, cx)
-                            .icon(IconName::Plus)
-                            .label(t("instances.create"))
-                            .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
+                        icon_button(
+                            "instance-create",
+                            ButtonKind::Green,
+                            IconName::Plus,
+                            "instances.create",
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
                     ),
             )
             .test_support()
@@ -445,7 +362,7 @@ impl Render for InstanceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::wait_until;
+    use crate::test_support::{frame, wait_until};
     use gpui_kit as gpui;
     use gpui_kit::{TestAppContext, test::TestWindowExt as _};
 
@@ -474,10 +391,7 @@ mod tests {
         }
         for dir in [first.clone(), second.clone()] {
             let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-            cx.update_window(handle.into(), |_, window, cx| {
-                manager.update(cx, |m, cx| m.attach_folder(dir, window, cx))
-            })
-            .unwrap();
+            manager.update(cx, |m, cx| m.attach_folder(dir, cx));
             wait_until(cx, |cx| {
                 store.read_with(cx, |s, _| s.list().iter().any(|i| i.name == name))
             });
@@ -485,23 +399,17 @@ mod tests {
         let (a, b) = store.read_with(cx, |s, _| (s.list()[0].clone(), s.list()[1].clone()));
         store.read_with(cx, |s, _| assert_eq!(s.active_id(), Some(b.id.as_str())));
 
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             assert!(window.find("instance-manager").visible());
             window.click(("instance-select", 0usize), cx);
-        })
-        .unwrap();
+        });
         wait_until(cx, |cx| {
             store.read_with(cx, |s, _| s.active_id() == Some(a.id.as_str()))
         });
 
         cx.update_window(handle.into(), |_, window, cx| {
             manager.update(cx, |m, cx| {
-                // a second start replaces the first field
-                let subscriptions = m._subscriptions.len();
                 m.start_rename(&a, window, cx);
-                m.start_rename(&a, window, cx);
-                assert_eq!(m._subscriptions.len(), subscriptions);
                 m.renaming
                     .as_ref()
                     .unwrap()
@@ -518,19 +426,14 @@ mod tests {
         // not while an install writes into it
         let job =
             cx.update(|cx| crate::activity::start_job(crate::activity::ActivityArea::Home, Some(&b.id), true, cx));
-        cx.update_window(handle.into(), |_, window, cx| {
-            manager.update(cx, |m, cx| m.detach(&b, window, cx))
-        })
-        .unwrap();
+        manager.update(cx, |m, cx| m.detach(&b, cx));
         cx.run_until_parked();
         store.read_with(cx, |s, _| assert_eq!(s.list().len(), 2));
         cx.update(|cx| job.end(cx));
 
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             window.click(("instance-detach", 1usize), cx);
-        })
-        .unwrap();
+        });
         wait_until(cx, |cx| store.read_with(cx, |s, _| s.list().len() == 1));
         assert!(second.exists());
     }

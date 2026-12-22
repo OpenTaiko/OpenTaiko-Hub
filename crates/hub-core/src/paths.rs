@@ -1,11 +1,10 @@
-// Where the Hub keeps its data. Same folders as the Tauri Hub, so installs carry over.
+// where the Hub keeps its data; existing installs use these folder names
 
 use std::path::{Path, PathBuf};
 
-/// Bundle identifier of the Tauri Hub; names the per-user folders.
+/// Names the per-user folders.
 pub const APP_IDENTIFIER: &str = "com.opentaiko.hub";
 
-/// The Hub's version, as downloads announce it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Name of the log file in the log folder.
@@ -26,7 +25,7 @@ pub struct HubPaths {
 }
 
 impl HubPaths {
-    /// The folders Tauri resolved for this identifier.
+    /// The user's folders.
     pub fn resolve() -> Self {
         Self {
             config_dir: dirs::config_dir().unwrap_or_default().join(APP_IDENTIFIER),
@@ -82,36 +81,32 @@ impl HubPaths {
 /// The folder the Hub keeps its working data in: the executable's own folder on Windows,
 /// an "OpenTaiko Hub" folder in Documents elsewhere. Dev builds use their own folder
 /// (devdata.rs).
-pub fn hub_root_dir() -> Option<PathBuf> {
+fn hub_root_dir() -> Option<PathBuf> {
     #[cfg(debug_assertions)]
     {
         Some(crate::devdata::dev_root())
     }
     #[cfg(all(not(debug_assertions), target_os = "windows"))]
     {
-        // what Tauri's resourceDir() resolved to on Windows
         std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
     }
     #[cfg(all(not(debug_assertions), not(target_os = "windows")))]
     {
-        // a folder of its own: generic names such as Songs or tmp in Documents itself are
-        // often the user's own (relocate.rs)
+        // Songs or tmp in Documents itself can be the user's own (relocate.rs)
         old_shared_root().map(|dir| dir.join("OpenTaiko Hub"))
     }
 }
 
-/// Where Linux and macOS kept the Hub's data before it had a folder of its own.
+/// Where Hub 0.2 kept its data on Linux and macOS.
 #[cfg(all(not(debug_assertions), not(target_os = "windows")))]
 pub(crate) fn old_shared_root() -> Option<PathBuf> {
     dirs::document_dir().or_else(dirs::home_dir)
 }
 
-/// True when the log file can be written here. Creating the folder is not proof: a
-/// folder inside a read-only install directory creates fine and then swallows every line.
-/// The real log file is probed, so no stray file is left behind.
-pub(crate) fn log_file_is_writable(dir: &Path) -> bool {
+/// True when the log file can be written here; a folder can be created and still be read-only.
+fn log_file_is_writable(dir: &Path) -> bool {
     std::fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -119,9 +114,8 @@ pub(crate) fn log_file_is_writable(dir: &Path) -> bool {
         .is_ok()
 }
 
-/// Resolves and creates the log folder: beside the Hub's other working data, where
-/// someone looks for it, else the per-user data folder. `None` when neither can be
-/// written; logging then goes to stderr only.
+/// Resolves and creates the log folder: beside the Hub's other data, else the per-user data
+/// folder. `None` when neither can be written.
 pub fn usable_log_dir(hub_root: Option<&Path>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(root) = hub_root {
@@ -172,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn the_folders_are_the_ones_tauri_resolved() {
+    fn the_folders_keep_their_names() {
         let paths = HubPaths::resolve();
         assert_eq!(paths.config_dir, dirs::config_dir().unwrap().join("com.opentaiko.hub"));
         assert_eq!(

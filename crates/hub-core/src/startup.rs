@@ -2,7 +2,6 @@
 // `relocate`, `paths::usable_log_dir`, `logging::init`, `log_startup`, `begin`; at exit `Guard::end_session`
 
 use std::path::Path;
-use std::sync::Mutex;
 
 use crate::guard::Guard;
 use crate::paths::HubPaths;
@@ -29,40 +28,23 @@ pub fn install_panic_hook() {
     }));
 }
 
-/// Moves the Hub's data to its current root folder, before anything creates folders there
-/// (the log folder) so the old ones can still move: a dev build's data out of target/debug,
-/// and on Linux and macOS the Hub's folders out of Documents itself. The returned lines
-/// are printed to stderr now and logged by `log_startup`.
+/// Moves the Hub's folders out of Documents on Linux and macOS, before anything creates
+/// folders in the new place (the log folder). `log_startup` logs the returned lines.
 pub fn relocate(paths: &HubPaths) -> Report {
-    let registry = paths.instances_file();
-    // the roots file is moved to where guard.rs reads it before the relocation rewrites it
-    crate::guard::move_into_private_dir(&paths.local_data_dir);
-    let roots = paths
-        .roots_file()
-        .unwrap_or_else(|| paths.local_data_dir.join(crate::guard::INSTANCE_ROOTS));
-    #[cfg(debug_assertions)]
-    let report = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .zip(paths.hub_root.clone())
-        .map(|(old_root, new_root)| crate::devdata::migrate_from(&old_root, &new_root, &registry, &roots))
-        .unwrap_or_default();
     #[cfg(all(not(debug_assertions), not(target_os = "windows")))]
-    let report = match (crate::paths::old_shared_root(), paths.hub_root.as_deref()) {
-        (Some(old_root), Some(new_root)) => {
-            crate::relocate::migrate_documents_layout(&old_root, new_root, &registry, &roots)
+    if let (Some(old_root), Some(new_root), Some(roots)) = (
+        crate::paths::old_shared_root(),
+        paths.hub_root.as_deref(),
+        paths.roots_file(),
+    ) {
+        let report = crate::relocate::migrate_documents_layout(&old_root, new_root, &paths.instances_file(), &roots);
+        for line in &report.lines {
+            eprintln!("{}", line);
         }
-        _ => Report::default(),
-    };
-    #[cfg(all(not(debug_assertions), target_os = "windows"))]
-    let report = {
-        let _ = (&registry, &roots);
-        Report::default()
-    };
-    for line in &report.lines {
-        eprintln!("{}", line);
+        return report;
     }
-    report
+    let _ = paths;
+    Report::default()
 }
 
 /// The first lines of every log: version, OS, log folder, and what the relocation did.
@@ -106,39 +88,9 @@ pub fn begin(paths: HubPaths) -> Guard {
     guard
 }
 
-/// What moving the Hub's data did at startup, kept until the app tells the user once.
-#[derive(Default)]
-pub struct RelocationNotice(Mutex<Option<Report>>);
-
-impl RelocationNotice {
-    /// Keeps `report` when there is something to tell.
-    pub fn new(report: &Report) -> Self {
-        Self(Mutex::new((!report.is_quiet()).then(|| report.clone())))
-    }
-
-    /// The report, once.
-    pub fn take(&self) -> Option<Report> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_relocation_report_is_told_once_and_only_when_something_moved() {
-        assert!(RelocationNotice::new(&Report::default()).take().is_none());
-        let tmp = tempfile::tempdir().unwrap();
-        let mut report = Report::new(tmp.path());
-        report.problem("Could not move x".into());
-        let kept = RelocationNotice::new(&report);
-        assert_eq!(
-            kept.take().map(|r| r.problems),
-            Some(vec!["Could not move x".to_string()])
-        );
-        assert!(kept.take().is_none());
-    }
 
     #[test]
     fn a_first_start_records_the_session_and_no_instance() {

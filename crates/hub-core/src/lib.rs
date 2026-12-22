@@ -18,6 +18,8 @@ pub mod logging;
 pub mod migrate;
 pub mod paths;
 pub mod procs;
+// called by Linux and macOS release builds only
+#[cfg_attr(any(debug_assertions, target_os = "windows"), allow(dead_code))]
 pub mod relocate;
 pub mod scan;
 pub mod services;
@@ -26,14 +28,12 @@ pub mod single_instance;
 pub mod startup;
 pub mod writes;
 
-pub use download::{InstallEntry, InstallReport, ProgressFn, ProgressPayload};
 pub use error::{Error, Result};
 pub use game::{GameExit, RunningGames};
 pub use guard::{Guard, PickKind};
 pub use instances::{BuildChannel, BuildOption, ExperimentalBuild, Instance, Instances};
-pub use jobs::{CancelToken, ClosePrompt, CloseRequest, Jobs};
+pub use jobs::{CancelToken, CloseRequest, Jobs};
 pub use paths::HubPaths;
 pub use relocate::Report as RelocationReport;
 pub use settings::{HubSettings, Settings};
-pub use single_instance::{AlreadyRunning, InstanceGuard};
-pub use startup::RelocationNotice;
+pub use single_instance::InstanceGuard;

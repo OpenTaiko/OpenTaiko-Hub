@@ -1,72 +1,46 @@
 //! Skins, characters and puchicharas of the selected instance.
 
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{collections::HashMap, future::Future, ops::Range};
 
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AsyncApp, Context, Div, ElementId, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Stateful, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window,
+    AnyElement, App, AsyncApp, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ListSizingBehavior,
+    ParentElement as _, Render, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
     assets::IconName,
-    component::{Disableable as _, Icon, h_flex, v_flex},
-    div, px, relative,
+    component::{Disableable as _, Icon, h_flex, scroll::ScrollableElement as _, v_flex},
+    div, px, relative, uniform_list,
 };
 use hub_core::{
     Error, Instance,
-    services::assets::{
-        self as service, BulkEvent, BulkFn, BulkSummary, CatalogLoad, FailureNotice, InstallFailure, LocalAssets,
-        PercentFn, VersionChip,
-    },
+    services::assets::{self as service, BulkEvent, BulkSummary, FailureNotice, InstallFailure, LocalAssets},
 };
 use hub_model::assets::{AssetCatalog, AssetInfo, AssetType, LocalAsset};
 
+#[cfg(test)]
+use crate::components::toast::ToastKind;
 use crate::{
-    activity::{self, ActivityArea, ActivityState, Job},
+    activity::{ActivityArea, ActivityState, Job, start_job},
     components::{
-        ButtonKind, ChipState, Confirm, Toast, ToastKind, asset_status_cell::asset_status_cell, card, confirm,
-        hub_button, progress_bar, push_toast, version_chip,
+        ButtonKind, Confirm, Toast,
+        asset_status_cell::{asset_status_cell, part_id},
+        card, confirm, fetch_error, hub_button, icon_button, progress_bar, show_toast, table_card, table_header,
+        table_row, tip, version_chip,
     },
     errors::describe,
     i18n::{t, t_args},
     instances::InstanceStore,
-    runtime::{self, ProgressSender},
+    runtime::{self, ReportFn, TaskPanicked, run_with_reports},
     state::backend,
-    theme::{HubThemeExt as _, rgb},
+    theme::HubThemeExt as _,
 };
-
-/// Which assets the page lists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AssetKind {
-    Skins,
-    Characters,
-    Puchicharas,
-}
-
-impl AssetKind {
-    /// Translation key of the tab label.
-    pub fn label_key(self) -> &'static str {
-        match self {
-            AssetKind::Skins => "assets.tab.skins",
-            AssetKind::Characters => "assets.tab.characters",
-            AssetKind::Puchicharas => "assets.tab.puchicharas",
-        }
-    }
-
-    /// The catalog type.
-    pub fn asset_type(self) -> AssetType {
-        match self {
-            AssetKind::Skins => AssetType::Skins,
-            AssetKind::Characters => AssetType::Characters,
-            AssetKind::Puchicharas => AssetType::Puchicharas,
-        }
-    }
-}
 
 /// Column widths as parts of the table: asset, version, resolution, author, size, status.
 const COLUMNS: [f32; 6] = [0.24, 0.13, 0.13, 0.17, 0.12, 0.21];
 
-/// A bulk download in progress.
+/// Room for the installed version above its button.
+const ROW_HEIGHT: f32 = 78.;
+
 struct BulkRun {
-    run: u64,
     job: Job,
     /// bar, 0 to 100
     percent: f64,
@@ -85,7 +59,7 @@ enum Landed {
 
 /// One page for the three kinds; kept alive once opened so downloads go on.
 pub struct AssetsPage {
-    kind: AssetKind,
+    kind: AssetType,
     latest_game: Option<String>,
     catalog: AssetCatalog,
     catalog_failed: bool,
@@ -103,20 +77,10 @@ pub struct AssetsPage {
     /// install percent by type and folder
     progress: HashMap<AssetType, HashMap<String, f64>>,
     bulk: HashMap<AssetType, BulkRun>,
-    next_run: u64,
-    _instances: Option<Subscription>,
+    scroll: UniformListScrollHandle,
+    _instances: Subscription,
     #[cfg(test)]
     shown: Vec<(ToastKind, SharedString)>,
-}
-
-/// The selected instance.
-fn active_instance(cx: &App) -> Option<Instance> {
-    InstanceStore::try_global(cx).and_then(|store| store.read(cx).active().cloned())
-}
-
-/// The game version of an instance; None when unread or no build.
-fn game_version(id: &str, cx: &App) -> Option<String> {
-    InstanceStore::try_global(cx).and_then(|store| store.read(cx).version(id).map(String::from))
 }
 
 /// `dl.error.failed_abort` and the explained error.
@@ -124,30 +88,32 @@ fn failed_text(error: &Error) -> SharedString {
     format!("{}<br>{}", t("dl.error.failed_abort"), describe(error)).into()
 }
 
+fn panic_toast(panic: TaskPanicked) -> Toast {
+    let error = Error::from(panic);
+    Toast::error(failed_text(&error)).details(error.to_string())
+}
+
 /// The translated plural name of a type (`assets.type.*`).
 fn type_name(asset_type: AssetType) -> String {
     t(&format!("assets.type.{}", asset_type.catalog_key().to_lowercase())).to_string()
-}
-
-fn chip_state_of(chip: VersionChip) -> ChipState {
-    match chip {
-        VersionChip::Fits => ChipState::Fits,
-        VersionChip::UpdateGame => ChipState::UpdateGame,
-        VersionChip::Incompatible => ChipState::Incompatible,
-        VersionChip::Plain => ChipState::Neutral,
-    }
-}
-
-fn row_id(part: &str, folder: &str) -> ElementId {
-    SharedString::from(format!("asset-{part}-{folder}")).into()
 }
 
 fn cell(column: usize) -> Div {
     div().flex_none().w(relative(COLUMNS[column])).min_w_0().px_2().py_2()
 }
 
+/// Text cut at the cell's end, whole in its tooltip.
+fn cut_text(part: &str, folder: &str, text: &str) -> Stateful<Div> {
+    let text = SharedString::from(text.to_string());
+    div()
+        .id(part_id(part, folder))
+        .truncate()
+        .child(text.clone())
+        .tooltip(tip(text))
+}
+
 impl AssetsPage {
-    pub fn new(kind: AssetKind, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(kind: AssetType, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut page = Self::idle(kind, cx);
         // tests stay offline: they pass their catalog in
         if !cfg!(test) {
@@ -157,12 +123,10 @@ impl AssetsPage {
     }
 
     /// The page before its catalog arrives; scans the selected instance.
-    fn idle(kind: AssetKind, cx: &mut Context<Self>) -> Self {
-        let instances = InstanceStore::try_global(cx).map(|store| {
-            cx.observe(&store, |this: &mut Self, _, cx| {
-                this.sync_instance(cx);
-                cx.notify();
-            })
+    fn idle(kind: AssetType, cx: &mut Context<Self>) -> Self {
+        let instances = cx.observe(&InstanceStore::global(cx), |this: &mut Self, _, cx| {
+            this.sync_instance(cx);
+            cx.notify();
         });
         let mut page = Self {
             kind,
@@ -179,7 +143,7 @@ impl AssetsPage {
             landed: Vec::new(),
             progress: HashMap::new(),
             bulk: HashMap::new(),
-            next_run: 0,
+            scroll: UniformListScrollHandle::new(),
             _instances: instances,
             #[cfg(test)]
             shown: Vec::new(),
@@ -188,14 +152,10 @@ impl AssetsPage {
         page
     }
 
-    pub fn kind(&self) -> AssetKind {
-        self.kind
-    }
-
-    /// Shows another kind.
-    pub fn set_kind(&mut self, kind: AssetKind, cx: &mut Context<Self>) {
+    pub fn set_kind(&mut self, kind: AssetType, cx: &mut Context<Self>) {
         if self.kind != kind {
             self.kind = kind;
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         }
     }
@@ -209,6 +169,7 @@ impl AssetsPage {
         }
     }
 
+    #[cfg(test)]
     pub fn latest_game_version(&self) -> Option<&str> {
         self.latest_game.as_deref()
     }
@@ -221,33 +182,36 @@ impl AssetsPage {
             cx,
             async move { service::load_catalog(&cache_dir).await },
             |this, loaded, cx| {
-                let loaded = loaded.unwrap_or_else(|panic| CatalogLoad {
-                    error: Some(Error::from(panic.to_string())),
-                    ..CatalogLoad::default()
-                });
-                this.apply_catalog(loaded, cx);
+                this.apply_catalog(runtime::settled(loaded), cx);
             },
         ));
         cx.notify();
     }
 
-    fn apply_catalog(&mut self, loaded: CatalogLoad, cx: &mut Context<Self>) {
+    fn apply_catalog(&mut self, loaded: hub_core::Result<AssetCatalog>, cx: &mut Context<Self>) {
         // an empty table would read as "everything is up to date"
-        self.catalog_failed = loaded.failed();
+        self.catalog_failed = loaded.is_err();
         self.catalog_loading = false;
-        self.catalog = loaded.catalog;
+        self.catalog = loaded
+            .inspect_err(|error| log::error!("Failed to fetch the asset catalog: {error}"))
+            .unwrap_or_default();
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_catalog(&mut self, catalog: AssetCatalog, cx: &mut Context<Self>) {
+        self.apply_catalog(Ok(catalog), cx);
     }
 
     /// Rescans when another instance is selected or its game version changes.
     fn sync_instance(&mut self, cx: &mut Context<Self>) {
-        let Some(instance) = active_instance(cx) else {
+        let Some(instance) = InstanceStore::active_instance(cx) else {
             return;
         };
         if service::is_blocked(&instance) {
             return;
         }
-        let version = game_version(&instance.id, cx);
+        let version = InstanceStore::version_of(&instance.id, cx);
         if version.is_none() {
             // no build: nothing to list, scanned once one is installed
             self.scanned_id = None;
@@ -274,8 +238,8 @@ impl AssetsPage {
             cx,
             async move { service::scan_all(&guard, &dir).await },
             move |this, found, cx| {
-                let active =
-                    active_instance(cx).is_some_and(|active| active.id == id) && game_version(&id, cx) == version;
+                let active = InstanceStore::active_instance(cx).is_some_and(|active| active.id == id)
+                    && InstanceStore::version_of(&id, cx) == version;
                 this.scanned(active, found.unwrap_or_default());
                 cx.notify();
             },
@@ -314,86 +278,40 @@ impl AssetsPage {
         self.apply(asset_type, change);
     }
 
-    /// Shows a toast in `target` after the current update.
-    fn show(
-        &mut self,
-        target: AnyWindowHandle,
-        kind: ToastKind,
-        message: SharedString,
-        details: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn show(&mut self, toast: Toast, cx: &mut Context<Self>) {
         #[cfg(test)]
-        self.shown.push((kind, message.clone()));
-        let toast = match kind {
-            ToastKind::Info => Toast::info(message),
-            ToastKind::Success => Toast::success(message),
-            ToastKind::Warning => Toast::warning(message),
-            ToastKind::Error => Toast::error(message),
-        };
-        let toast = match details {
-            Some(details) => toast.details(details),
-            None => toast,
-        };
-        cx.defer(move |cx| {
-            target.update(cx, |_, window, cx| push_toast(window, cx, toast)).ok();
-        });
+        self.shown.push((toast.kind, toast.message.clone()));
+        show_toast(cx, toast);
     }
 
     /// Said once before a run starts.
-    fn can_write_into(&mut self, instance: &Instance, target: AnyWindowHandle, cx: &mut Context<Self>) -> bool {
+    fn can_write_into(&mut self, instance: &Instance, cx: &mut Context<Self>) -> bool {
         if service::is_blocked(instance) {
-            self.show(
-                target,
-                ToastKind::Warning,
-                t("assets.experimental.blocked_text"),
-                None,
-                cx,
-            );
+            self.show(Toast::warning(t("assets.experimental.blocked_text")), cx);
             return false;
         }
         // an install replaces the game's files, these included
         if ActivityState::global(cx).instance_in_use(&instance.id, false) {
-            self.show(target, ToastKind::Warning, t("assets.error.instance_busy"), None, cx);
+            self.show(Toast::warning(t("assets.error.instance_busy")), cx);
             return false;
         }
         true
     }
 
-    /// Runs `work` under `job` with its reports fed to `on_report`, then `done`. The job
-    /// ends even when the page is gone.
+    /// Runs `work` under `job`, then `done`; the job ends even when the page is gone.
     fn spawn_job<P, T, F>(
         cx: &mut Context<Self>,
         job: Job,
-        work: impl FnOnce(ProgressSender<P>) -> F,
-        mut on_report: impl FnMut(&mut Self, P, &mut Context<Self>) + 'static,
-        done: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
+        work: impl FnOnce(ReportFn<P>) -> F + 'static,
+        on_report: impl FnMut(&mut Self, P, &mut Context<Self>) + 'static,
+        done: impl FnOnce(&mut Self, Result<T, TaskPanicked>, &mut Context<Self>) + 'static,
     ) where
         P: Send + 'static,
         T: Send + 'static,
         F: Future<Output = T> + Send + 'static,
     {
-        let (tx, mut rx) = runtime::progress_channel();
-        let handle = runtime::spawn_detached(work(tx));
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            // every report comes before the outcome
-            while let Some(first) = rx.recv().await {
-                let mut batch = vec![first];
-                while let Ok(next) = rx.try_recv() {
-                    batch.push(next);
-                }
-                this.update(cx, |this, cx| {
-                    for item in batch {
-                        on_report(this, item, cx);
-                    }
-                    cx.notify();
-                })
-                .ok();
-            }
-            let output = handle.await.map_err(|error| {
-                log::error!("background task failed: {error}");
-                error.to_string()
-            });
+            let output = run_with_reports(&this, cx, work, on_report).await;
             cx.update(|cx| job.end(cx));
             this.update(cx, |this, cx| {
                 done(this, output, cx);
@@ -406,16 +324,15 @@ impl AssetsPage {
 
     /// Row button: installs, after a confirmation when an older skin is replaced.
     fn request_install(&mut self, asset_type: AssetType, info: AssetInfo, window: &mut Window, cx: &mut Context<Self>) {
-        let target = window.window_handle();
-        let Some(instance) = active_instance(cx) else {
+        let Some(instance) = InstanceStore::active_instance(cx) else {
             return;
         };
-        if !self.can_write_into(&instance, target, cx) {
+        if !self.can_write_into(&instance, cx) {
             return;
         }
         // files the new version no longer has would be left behind
         if !service::replaces_skin(asset_type, &info, self.local.find(asset_type, &info)) {
-            self.install(asset_type, info, instance, false, target, cx);
+            self.install(asset_type, info, instance, false, cx);
             return;
         }
         let name: hub_i18n::Arg = info.name.clone().into();
@@ -429,10 +346,8 @@ impl AssetsPage {
         let page = cx.entity().downgrade();
         confirm(window, cx, texts, move |_, cx| {
             let (info, instance) = (info.clone(), instance.clone());
-            page.update(cx, |this, cx| {
-                this.install(asset_type, info, instance, true, target, cx)
-            })
-            .ok();
+            page.update(cx, |this, cx| this.install(asset_type, info, instance, true, cx))
+                .ok();
         });
     }
 
@@ -443,25 +358,21 @@ impl AssetsPage {
         info: AssetInfo,
         instance: Instance,
         replace: bool,
-        target: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let job = activity::start_job(ActivityArea::Home, Some(&instance.id), false, cx);
+        let job = start_job(ActivityArea::Home, Some(&instance.id), false, cx);
         let folder = info.folder.clone();
         self.progress.entry(asset_type).or_default().insert(folder.clone(), 0.0);
         cx.notify();
         let guard = backend(cx).guard.clone();
-        let jobs = activity::jobs(cx);
+        let jobs = backend(cx).jobs.clone();
         let job_id = job.id().to_string();
         let dir = instance.dir();
         let key = folder.clone();
         Self::spawn_job(
             cx,
             job,
-            move |tx: ProgressSender<f64>| async move {
-                let report: PercentFn = Arc::new(move |percent| {
-                    tx.send(percent).ok();
-                });
+            move |report| async move {
                 service::install_asset(&guard, &jobs, Some(&job_id), &dir, asset_type, &info, replace, report).await
             },
             move |this, percent, _| {
@@ -474,7 +385,7 @@ impl AssetsPage {
                 if let Some(rows) = this.progress.get_mut(&asset_type) {
                     rows.remove(&folder);
                 }
-                this.installed(asset_type, &folder, &instance.id, outcome, target, cx);
+                this.installed(asset_type, &folder, &instance.id, outcome, cx);
             },
         );
     }
@@ -484,20 +395,13 @@ impl AssetsPage {
         asset_type: AssetType,
         folder: &str,
         instance_id: &str,
-        outcome: Result<Result<LocalAsset, InstallFailure>, String>,
-        target: AnyWindowHandle,
+        outcome: Result<Result<LocalAsset, InstallFailure>, TaskPanicked>,
         cx: &mut Context<Self>,
     ) {
         let here = self.scanned_id.as_deref() == Some(instance_id);
         match outcome {
             Ok(Ok(local)) => {
-                self.show(
-                    target,
-                    ToastKind::Success,
-                    t("assets.success.download_complete"),
-                    None,
-                    cx,
-                );
+                self.show(Toast::success(t("assets.success.download_complete")), cx);
                 if here {
                     self.land(asset_type, Landed::Installed(local));
                 }
@@ -515,33 +419,32 @@ impl AssetsPage {
                     FailureNotice::Refused => t("dl.error.failed_abort"),
                     FailureNotice::Failed => failed_text(&failure.error),
                 };
-                self.show(target, ToastKind::Error, message, Some(failure.error.to_string()), cx);
+                self.show(Toast::error(message).details(failure.error.to_string()), cx);
             }
             Err(panic) => {
-                let message = failed_text(&Error::from(panic.clone()));
-                self.show(target, ToastKind::Error, message, Some(panic), cx);
+                self.show(panic_toast(panic), cx);
             }
         }
     }
 
     /// Bulk button: every entry missing or at another version; not for skins.
-    fn bulk_download(&mut self, asset_type: AssetType, window: &mut Window, cx: &mut Context<Self>) {
+    fn bulk_download(&mut self, asset_type: AssetType, cx: &mut Context<Self>) {
         // skins are updated one at a time, each after a confirmation
         if asset_type == AssetType::Skins {
             return;
         }
-        let target = window.window_handle();
         if self.scanning {
             let message = t_args("assets.error.scanning", &[("type", type_name(asset_type).into())]);
-            self.show(target, ToastKind::Warning, message, None, cx);
+            self.show(Toast::warning(message), cx);
             return;
         }
-        if self.catalog_loading {
+        // a second click before the button is gone
+        if self.catalog_loading || self.bulk.contains_key(&asset_type) {
             return;
         }
         // without the catalog nothing is known to be missing
         if self.catalog_failed {
-            self.show(target, ToastKind::Warning, t("common.fetch_error"), None, cx);
+            self.show(Toast::warning(t("common.fetch_error")), cx);
             return;
         }
         let todo = service::pending_assets(&self.catalog, &self.local, asset_type);
@@ -550,22 +453,19 @@ impl AssetsPage {
                 "assets.success.all_up_to_date",
                 &[("type", type_name(asset_type).into())],
             );
-            self.show(target, ToastKind::Success, message, None, cx);
+            self.show(Toast::success(message), cx);
             return;
         }
-        let Some(instance) = active_instance(cx) else {
+        let Some(instance) = InstanceStore::active_instance(cx) else {
             return;
         };
-        if !self.can_write_into(&instance, target, cx) {
+        if !self.can_write_into(&instance, cx) {
             return;
         }
-        let job = activity::start_job(ActivityArea::Home, Some(&instance.id), false, cx);
-        self.next_run += 1;
-        let run = self.next_run;
+        let job = start_job(ActivityArea::Home, Some(&instance.id), false, cx);
         self.bulk.insert(
             asset_type,
             BulkRun {
-                run,
                 job: job.clone(),
                 percent: 0.0,
                 cancel_requested: false,
@@ -574,26 +474,23 @@ impl AssetsPage {
         );
         cx.notify();
         let guard = backend(cx).guard.clone();
-        let jobs = activity::jobs(cx);
+        let jobs = backend(cx).jobs.clone();
         let job_id = job.id().to_string();
         let dir = instance.dir();
         let instance_id = instance.id;
         Self::spawn_job(
             cx,
             job,
-            move |tx: ProgressSender<BulkEvent>| async move {
-                let report: BulkFn = Arc::new(move |event| {
-                    tx.send(event).ok();
-                });
+            move |report| async move {
                 service::bulk_download(&guard, &jobs, &job_id, &dir, asset_type, &todo, report).await
             },
-            move |this, event, _| this.bulk_event(asset_type, run, &instance_id, event),
-            move |this, outcome, cx| this.bulk_done(asset_type, run, outcome, target, cx),
+            move |this, event, _| this.bulk_event(asset_type, &instance_id, event),
+            move |this, outcome, cx| this.bulk_done(asset_type, outcome, cx),
         );
     }
 
-    fn bulk_event(&mut self, asset_type: AssetType, run: u64, instance_id: &str, event: BulkEvent) {
-        let Some(bulk) = self.bulk.get_mut(&asset_type).filter(|b| b.run == run) else {
+    fn bulk_event(&mut self, asset_type: AssetType, instance_id: &str, event: BulkEvent) {
+        let Some(bulk) = self.bulk.get_mut(&asset_type) else {
             return;
         };
         let rows = self.progress.entry(asset_type).or_default();
@@ -609,7 +506,7 @@ impl AssetsPage {
                     self.land(asset_type, Landed::Installed(local));
                 }
             }
-            BulkEvent::Failed { folder, .. } => {
+            BulkEvent::Failed { folder } => {
                 rows.remove(&folder);
                 bulk.current = None;
             }
@@ -623,17 +520,7 @@ impl AssetsPage {
         }
     }
 
-    fn bulk_done(
-        &mut self,
-        asset_type: AssetType,
-        run: u64,
-        outcome: Result<hub_core::Result<BulkSummary>, String>,
-        target: AnyWindowHandle,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.bulk.get(&asset_type).is_some_and(|b| b.run == run) {
-            return;
-        }
+    fn bulk_done(&mut self, asset_type: AssetType, outcome: Result<BulkSummary, TaskPanicked>, cx: &mut Context<Self>) {
         let Some(bulk) = self.bulk.remove(&asset_type) else {
             return;
         };
@@ -641,18 +528,13 @@ impl AssetsPage {
             rows.remove(folder);
         }
         match outcome {
-            Ok(Ok(summary)) => {
+            Ok(summary) => {
                 // one summary instead of a toast per asset
                 let summary = BulkSummary {
                     cancelled: summary.cancelled || bulk.cancel_requested,
                     ..summary
                 };
                 let key = summary.notice_key();
-                let kind = match key {
-                    "bulk.cancelled" => ToastKind::Warning,
-                    "bulk.failed" => ToastKind::Error,
-                    _ => ToastKind::Success,
-                };
                 let message = t_args(
                     key,
                     &[
@@ -661,12 +543,15 @@ impl AssetsPage {
                         ("failed", summary.failed.into()),
                     ],
                 );
-                self.show(target, kind, message, None, cx);
+                let toast = match key {
+                    "bulk.cancelled" => Toast::warning(message),
+                    "bulk.failed" => Toast::error(message),
+                    _ => Toast::success(message),
+                };
+                self.show(toast, cx);
             }
-            Ok(Err(error)) => log::error!("Bulk download refused: {error}"),
             Err(panic) => {
-                let message = failed_text(&Error::from(panic.clone()));
-                self.show(target, ToastKind::Error, message, Some(panic), cx);
+                self.show(panic_toast(panic), cx);
             }
         }
     }
@@ -712,25 +597,11 @@ impl AssetsPage {
             .w_full()
             .p_3()
             .mb_2()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            // tailwind red 500
-            .child(Icon::new(IconName::TriangleAlert).text_color(rgb(0xFB2C36)))
-            .child(
-                div()
-                    .flex_1()
-                    .font_weight(FontWeight::BOLD)
-                    .child(t("common.fetch_error")),
-            )
-            .child(
-                hub_button("assets-retry", ButtonKind::Blue, cx)
-                    .icon(IconName::RefreshCw)
-                    .label(t("common.retry"))
-                    .on_click(cx.listener(|this, _, _, cx| this.load_catalog(cx))),
-            )
+            .child(fetch_error(
+                "assets-retry",
+                cx.listener(|this, _, _, cx| this.load_catalog(cx)),
+                cx,
+            ))
             .test_support()
             .into_any_element()
     }
@@ -744,7 +615,7 @@ impl AssetsPage {
             } else {
                 t("common.cancel")
             };
-            let bar = progress_bar("assets-bulk-progress", Some(bulk.percent as f32), 100., cx);
+            let bar = progress_bar("assets-bulk-progress", Some(bulk.percent as f32), cx);
             return Some(
                 h_flex()
                     .w_full()
@@ -766,110 +637,113 @@ impl AssetsPage {
             return None;
         }
         Some(
-            hub_button("assets-bulk", ButtonKind::Green, cx)
-                .icon(IconName::Download)
-                .label(t("assets.button.bulk_download"))
-                .disabled(self.catalog_loading)
-                .on_click(cx.listener(move |this, _, window, cx| this.bulk_download(asset_type, window, cx)))
-                .into_any_element(),
+            icon_button(
+                "assets-bulk",
+                ButtonKind::Green,
+                IconName::Download,
+                "assets.button.bulk_download",
+                cx,
+            )
+            .disabled(self.catalog_loading)
+            .on_click(cx.listener(move |this, _, _, cx| this.bulk_download(asset_type, cx)))
+            .into_any_element(),
         )
     }
 
-    fn table(&self, asset_type: AssetType, game_version: Option<&str>, cx: &mut Context<Self>) -> Stateful<Div> {
-        let line = cx.hub_theme().row_line();
-        let row = || h_flex().w_full().items_center().border_b_1().border_color(line);
+    fn row(&self, ix: usize, game_version: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        let asset_type = self.kind;
+        let info = &self.catalog.list(asset_type)[ix];
+        let folder = info.folder.as_str();
+        let status = service::row_status(
+            asset_type,
+            info,
+            self.local.find(asset_type, info),
+            self.scanning,
+            game_version,
+            self.latest_game.as_deref(),
+        );
+        let progress = self.progress.get(&asset_type).and_then(|rows| rows.get(folder));
+        let on_click = cx.listener(move |this, _, window, cx| {
+            if let Some(info) = this.catalog.list(asset_type).get(ix).cloned() {
+                this.request_install(asset_type, info, window, cx);
+            }
+        });
+        let size = hub_model::format::format_size(info.size, hub_i18n::locale());
+        table_row(ix, cx)
+            .id(part_id("row", folder))
+            .h(px(ROW_HEIGHT))
+            .items_center()
+            .overflow_hidden()
+            .child(cell(0).child(cut_text("name", folder, &info.name)))
+            // a row, so the chip is as wide as its text
+            .child(cell(1).flex().child(version_chip(
+                part_id("version", folder),
+                info.version.clone(),
+                status.chip,
+                cx,
+            )))
+            .child(cell(2).truncate().children(info.resolution.clone()))
+            .child(cell(3).children(info.creator.as_ref().map(|name| cut_text("author", folder, name))))
+            .child(cell(4).truncate().child(size))
+            .child(cell(5).child(asset_status_cell(folder, &status, progress.copied(), on_click, cx)))
+            .test_support()
+            .into_any_element()
+    }
+
+    fn table(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let titles = ["asset", "version", "resolution", "author", "size", "status"];
-        let head = row().font_weight(FontWeight::BOLD).children(
+        let header = table_header(cx).children(
             titles
                 .iter()
                 .enumerate()
-                .map(|(column, title)| cell(column).child(t(&format!("assets.col.{title}")))),
+                .map(|(column, title)| cell(column).truncate().child(t(&format!("assets.col.{title}")))),
         );
-        let tools = row()
-            .children((0..5).map(cell))
-            .child(cell(5).children(self.bulk_control(asset_type, cx)));
-
-        let locale = hub_i18n::locale();
-        let rows: Vec<AnyElement> = self
-            .catalog
-            .list(asset_type)
-            .iter()
-            .map(|info| {
-                let folder = info.folder.as_str();
-                let status = service::row_status(
-                    asset_type,
-                    info,
-                    self.local.find(asset_type, info),
-                    self.scanning,
-                    game_version,
-                    self.latest_game.as_deref(),
-                );
-                let progress = self
-                    .progress
-                    .get(&asset_type)
-                    .and_then(|rows| rows.get(folder))
-                    .copied();
-                // entry looked up on click
-                let on_click = {
-                    let folder = SharedString::from(folder.to_string());
-                    cx.listener(move |this, _, window, cx| {
-                        let info = this
-                            .catalog
-                            .list(asset_type)
-                            .iter()
-                            .find(|i| i.folder == folder.as_ref())
-                            .cloned();
-                        if let Some(info) = info {
-                            this.request_install(asset_type, info, window, cx);
-                        }
-                    })
-                };
-                row()
-                    .id(row_id("row", folder))
-                    .hover(move |style| style.bg(line))
-                    .child(cell(0).child(info.name.clone()))
-                    .child(cell(1).child(version_chip(
-                        row_id("version", folder),
-                        info.version.clone(),
-                        chip_state_of(status.chip),
-                        cx,
-                    )))
-                    .child(cell(2).child(info.resolution.clone().unwrap_or_default()))
-                    .child(cell(3).child(info.creator.clone().unwrap_or_default()))
-                    .child(cell(4).child(hub_model::format::format_size(info.size, locale)))
-                    .child(cell(5).child(asset_status_cell(folder, &status, progress, on_click, cx)))
-                    .test_support()
-                    .into_any_element()
-            })
-            .collect();
-
-        v_flex()
+        let bulk = self.bulk_control(self.kind, cx).map(|control| {
+            h_flex()
+                .flex_none()
+                .justify_end()
+                .border_b_1()
+                .border_color(cx.hub_theme().row_line())
+                .child(cell(5).child(control))
+        });
+        let rows = uniform_list(
+            "assets-rows",
+            self.catalog.list(self.kind).len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let version = InstanceStore::active_instance(cx).and_then(|i| InstanceStore::version_of(&i.id, cx));
+                range.map(|ix| this.row(ix, version.as_deref(), cx)).collect::<Vec<_>>()
+            }),
+        )
+        .with_sizing_behavior(ListSizingBehavior::Infer)
+        .track_scroll(&self.scroll);
+        table_card(cx)
             .id("assets-table")
-            .w_full()
-            .text_sm()
-            .child(head)
-            .child(tools)
-            .children(rows)
+            .min_h_0()
+            .child(header)
+            .children(bulk)
+            .child(
+                v_flex()
+                    .relative()
+                    .min_h_0()
+                    .child(rows)
+                    .vertical_scrollbar(&self.scroll),
+            )
     }
 }
 
 impl Render for AssetsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (blocked, game_version) = InstanceStore::try_global(cx)
-            .and_then(|store| {
-                let store = store.read(cx);
-                let active = store.active()?;
-                Some((service::is_blocked(active), store.version(&active.id).map(String::from)))
-            })
-            .unwrap_or_default();
-        let asset_type = self.kind.asset_type();
         let page = v_flex().id("page-assets").w_full();
-        if blocked {
+        if InstanceStore::active_instance(cx)
+            .as_ref()
+            .is_some_and(service::is_blocked)
+        {
             return page.child(Self::blocked_card(cx)).test_support();
         }
-        let error_bar = self.catalog_failed.then(|| Self::fetch_error_bar(cx));
-        page.children(error_bar)
-            .child(self.table(asset_type, game_version.as_deref(), cx))
+        page.flex_1()
+            .min_h_0()
+            .children(self.catalog_failed.then(|| Self::fetch_error_bar(cx)))
+            .child(self.table(cx))
             .test_support()
     }
 }
@@ -877,7 +751,7 @@ impl Render for AssetsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{await_in, wait_until};
+    use crate::test_support::{attach_game, await_in, frame, wait_until};
     use gpui_kit as gpui;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, component::Root, test::TestWindowExt as _};
     use hub_core::BuildChannel;
@@ -886,33 +760,27 @@ mod tests {
         AssetInfo {
             name: format!("{folder} name"),
             folder: folder.into(),
-            folder_path: None,
             version: version.into(),
             resolution: Some("1080p".into()),
             creator: Some("someone".into()),
-            preview_image: None,
             size: 1.0,
             files_path: files.iter().map(|f| f.to_string()).collect(),
         }
     }
 
     /// B's file leaves its folder: refused before any request, so tests stay offline.
-    fn fixture() -> CatalogLoad {
-        let catalog = AssetCatalog {
+    fn fixture() -> hub_core::Result<AssetCatalog> {
+        Ok(AssetCatalog {
             skins: vec![entry("Skin", "0.7.0.0", &[])],
             characters: vec![
                 entry("A", "1", &["Characters\\A\\a.png"]),
                 entry("B", "1", &["Characters\\..\\x.dll"]),
             ],
             ..Default::default()
-        };
-        CatalogLoad {
-            catalog,
-            ..CatalogLoad::default()
-        }
+        })
     }
 
-    fn open(cx: &mut TestAppContext, kind: AssetKind) -> (WindowHandle<Root>, Entity<AssetsPage>) {
+    fn open(cx: &mut TestAppContext, kind: AssetType) -> (WindowHandle<Root>, Entity<AssetsPage>) {
         crate::test_support::open_window(cx, |window, cx| {
             cx.new(|cx| {
                 let mut page = AssetsPage::new(kind, window, cx);
@@ -920,14 +788,6 @@ mod tests {
                 page
             })
         })
-    }
-
-    fn render(cx: &mut TestAppContext, handle: WindowHandle<Root>, check: impl FnOnce(&mut Window, &mut App)) {
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            check(window, cx);
-        })
-        .unwrap();
     }
 
     fn idle(cx: &mut TestAppContext) -> bool {
@@ -967,22 +827,14 @@ mod tests {
         page.read_with(cx, |p, _| p.scanned_id.as_deref() == Some(id) && !p.scanning)
     }
 
-    /// The game files above in an instance with no build, selected.
-    fn attach_bare(cx: &mut TestAppContext, game: &tempfile::TempDir) -> Instance {
-        let store = cx.update(|cx| InstanceStore::global(cx));
-        let dir = game.path().to_path_buf();
-        let attach = store.update(cx, |store, cx| store.attach(dir, None, cx));
-        await_in(cx, attach).expect("attached")
-    }
-
     /// An instance with a build and the game files above, scanned.
     fn with_instance(
         cx: &mut TestAppContext,
-        kind: AssetKind,
+        kind: AssetType,
     ) -> (tempfile::TempDir, WindowHandle<Root>, Entity<AssetsPage>, Instance) {
         let game = game_files();
         let (handle, page) = open(cx, kind);
-        let instance = attach_bare(cx, &game);
+        let instance = attach_game(cx, game.path(), None);
         set_build(cx, &game, &instance.id, Some("0.6.0.0"));
         let id = instance.id.clone();
         wait_until(cx, |cx| scanned(cx, &page, &id));
@@ -992,8 +844,8 @@ mod tests {
     #[gpui::test]
     fn scans_once_a_build_is_installed(cx: &mut TestAppContext) {
         let game = game_files();
-        let (_handle, page) = open(cx, AssetKind::Characters);
-        let instance = attach_bare(cx, &game);
+        let (_handle, page) = open(cx, AssetType::Characters);
+        let instance = attach_game(cx, game.path(), None);
         let id = instance.id.clone();
         cx.run_until_parked();
         // no build: not scanned
@@ -1024,8 +876,8 @@ mod tests {
 
     #[gpui::test]
     fn lists_the_catalog_of_each_kind(cx: &mut TestAppContext) {
-        let (handle, page) = open(cx, AssetKind::Characters);
-        render(cx, handle, |window, _| {
+        let (handle, page) = open(cx, AssetType::Characters);
+        frame(cx, handle, |window, _| {
             assert!(window.find("page-assets").visible());
             assert!(window.find("asset-row-A").visible());
             // no instance: nothing installed
@@ -1034,8 +886,8 @@ mod tests {
             assert!(window.try_find("assets-fetch-error").is_none());
         });
 
-        page.update(cx, |page, cx| page.set_kind(AssetKind::Skins, cx));
-        render(cx, handle, |window, _| {
+        page.update(cx, |page, cx| page.set_kind(AssetType::Skins, cx));
+        frame(cx, handle, |window, _| {
             assert!(window.find("asset-row-Skin").visible());
             assert!(window.try_find("asset-row-A").is_none());
             assert!(window.try_find("assets-bulk").is_none());
@@ -1043,14 +895,10 @@ mod tests {
 
         // a failed catalog says so, and a bulk run has nothing to go by
         page.update(cx, |page, cx| {
-            page.set_kind(AssetKind::Characters, cx);
-            let failed = CatalogLoad {
-                error: Some(Error::from("offline")),
-                ..CatalogLoad::default()
-            };
-            page.apply_catalog(failed, cx);
+            page.set_kind(AssetType::Characters, cx);
+            page.apply_catalog(Err(Error::from("offline")), cx);
         });
-        render(cx, handle, |window, cx| {
+        frame(cx, handle, |window, cx| {
             assert!(window.find("assets-fetch-error").visible());
             assert!(window.find("assets-retry").visible());
             assert!(window.try_find("asset-row-A").is_none());
@@ -1063,19 +911,57 @@ mod tests {
         assert!(idle(cx));
     }
 
+    /// The page in a column as high as the window, as in the shell.
+    struct Column(Entity<AssetsPage>);
+
+    impl Render for Column {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            v_flex().size_full().child(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn only_the_rows_in_view_are_drawn(cx: &mut TestAppContext) {
+        let (handle, column) = crate::test_support::open_window(cx, |window, cx| {
+            let page = cx.new(|cx| AssetsPage::new(AssetType::Characters, window, cx));
+            cx.new(|_| Column(page))
+        });
+        let page = column.read_with(cx, |column, _| column.0.clone());
+        let characters = (0..300).map(|i| entry(&format!("C{i}"), "1", &[])).collect();
+        page.update(cx, |page, cx| {
+            let catalog = AssetCatalog {
+                characters,
+                ..Default::default()
+            };
+            page.set_catalog(catalog, cx);
+        });
+        let drawn = |window: &Window| {
+            (0..300)
+                .filter(|i| window.try_find(format!("asset-row-C{i}")).is_some())
+                .count()
+        };
+        frame(cx, handle, |window, _| {
+            assert!(window.find("asset-row-C0").visible());
+            assert!(drawn(window) < 15);
+        });
+        page.update(cx, |page, _| page.scroll.scroll_to_item(299, ScrollStrategy::Top));
+        frame(cx, handle, |window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("asset-row-C299").visible());
+            assert!(drawn(window) < 15);
+        });
+    }
+
     #[gpui::test]
     fn bulk_waits_for_the_catalog(cx: &mut TestAppContext) {
-        let (handle, page) = open(cx, AssetKind::Characters);
+        let (handle, page) = open(cx, AssetType::Characters);
         page.update(cx, |page, cx| {
             page.catalog = AssetCatalog::default();
             page.catalog_loading = true;
             cx.notify();
         });
-        render(cx, handle, |window, cx| window.click("assets-bulk", cx));
-        cx.update_window(handle.into(), |_, window, cx| {
-            page.update(cx, |page, cx| page.bulk_download(AssetType::Characters, window, cx));
-        })
-        .unwrap();
+        frame(cx, handle, |window, cx| window.click("assets-bulk", cx));
+        page.update(cx, |page, cx| page.bulk_download(AssetType::Characters, cx));
         // nothing is known to be up to date yet
         page.read_with(cx, |page, _| assert!(page.shown.is_empty()));
         page.update(cx, |page, cx| page.apply_catalog(fixture(), cx));
@@ -1084,7 +970,7 @@ mod tests {
 
     #[gpui::test]
     fn changes_during_a_scan_outlive_its_result(cx: &mut TestAppContext) {
-        let (_game, _handle, page, _) = with_instance(cx, AssetKind::Characters);
+        let (_game, _handle, page, _) = with_instance(cx, AssetType::Characters);
         page.update(cx, |page, _| {
             let a = page.local.of(AssetType::Characters)["A"].clone();
             let b = LocalAsset {
@@ -1106,8 +992,8 @@ mod tests {
 
     #[gpui::test]
     fn scans_then_reports_a_refused_install(cx: &mut TestAppContext) {
-        let (_game, handle, page, _) = with_instance(cx, AssetKind::Characters);
-        render(cx, handle, |window, cx| {
+        let (_game, handle, page, _) = with_instance(cx, AssetType::Characters);
+        frame(cx, handle, |window, cx| {
             assert!(window.find("asset-redownload-A").visible());
             assert!(window.find("asset-download-B").visible());
             window.click("asset-download-B", cx);
@@ -1128,9 +1014,9 @@ mod tests {
 
     #[gpui::test]
     fn bulk_download_takes_what_is_missing(cx: &mut TestAppContext) {
-        let (_game, handle, page, _) = with_instance(cx, AssetKind::Characters);
-        render(cx, handle, |window, cx| window.click("assets-bulk", cx));
-        render(cx, handle, |window, _| {
+        let (_game, handle, page, _) = with_instance(cx, AssetType::Characters);
+        frame(cx, handle, |window, cx| window.click("assets-bulk", cx));
+        frame(cx, handle, |window, _| {
             assert!(window.find("assets-bulk-cancel").visible());
             assert!(window.try_find("assets-bulk").is_none());
         });
@@ -1145,19 +1031,19 @@ mod tests {
             ],
         );
         assert_eq!(last_shown(cx, &page), Some((ToastKind::Error, failed)));
-        render(cx, handle, |window, _| {
+        frame(cx, handle, |window, _| {
             assert!(window.find("assets-bulk").visible());
         });
     }
 
     #[gpui::test]
     fn a_skin_update_asks_first(cx: &mut TestAppContext) {
-        let (game, handle, page, _) = with_instance(cx, AssetKind::Skins);
-        render(cx, handle, |window, cx| {
+        let (game, handle, page, _) = with_instance(cx, AssetType::Skins);
+        frame(cx, handle, |window, cx| {
             assert!(window.try_find("assets-bulk").is_none());
             window.click("asset-update-Skin", cx);
         });
-        render(cx, handle, |window, cx| {
+        frame(cx, handle, |window, cx| {
             assert!(window.find("dialog").visible());
             window.click("dialog-cancel", cx);
         });
@@ -1172,13 +1058,13 @@ mod tests {
 
     #[gpui::test]
     fn experimental_instances_are_blocked(cx: &mut TestAppContext) {
-        let (_game, handle, _page, instance) = with_instance(cx, AssetKind::Characters);
+        let (_game, handle, _page, instance) = with_instance(cx, AssetType::Characters);
         let store = cx.update(|cx| InstanceStore::global(cx));
         let update = store.update(cx, |store, cx| {
             store.update(&instance.id, |i| i.channel = Some(BuildChannel::Experimental), cx)
         });
         await_in(cx, update).unwrap();
-        render(cx, handle, |window, _| {
+        frame(cx, handle, |window, _| {
             assert!(window.find("assets-blocked").visible());
             assert!(window.try_find("assets-table").is_none());
         });

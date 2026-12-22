@@ -4,53 +4,58 @@ use std::borrow::Cow;
 
 use gpui_kit::{App, SharedString};
 
-// variable fonts (wght axis), OFL; licences beside them
-const FONTS: [&[u8]; 4] = [
-    include_bytes!("../assets/fonts/quicksand/Quicksand-VariableFont_wght.ttf"),
-    include_bytes!("../assets/fonts/space-grotesk/SpaceGrotesk-VariableFont_wght.ttf"),
-    include_bytes!("../assets/fonts/abril-fatface/AbrilFatface-Regular.ttf"),
-    include_bytes!("../assets/fonts/playfair-display/PlayfairDisplay-VariableFont_wght.ttf"),
+// family and file; variable fonts (wght axis), OFL, licences beside them
+const EMBEDDED: [(&str, &[u8]); 4] = [
+    (
+        "Quicksand",
+        include_bytes!("../assets/fonts/quicksand/Quicksand-VariableFont_wght.ttf"),
+    ),
+    (
+        "Space Grotesk",
+        include_bytes!("../assets/fonts/space-grotesk/SpaceGrotesk-VariableFont_wght.ttf"),
+    ),
+    (
+        "Abril Fatface",
+        include_bytes!("../assets/fonts/abril-fatface/AbrilFatface-Regular.ttf"),
+    ),
+    (
+        "Playfair Display",
+        include_bytes!("../assets/fonts/playfair-display/PlayfairDisplay-VariableFont_wght.ttf"),
+    ),
 ];
-
-/// Family names of the embedded fonts.
-pub const EMBEDDED_FAMILIES: [&str; 4] = ["Quicksand", "Space Grotesk", "Abril Fatface", "Playfair Display"];
 
 /// GPUI's name for the platform UI font.
 pub const SYSTEM_UI: &str = ".SystemUIFont";
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-const SYSTEM_SERIF: &str = "DejaVu Serif";
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-const SYSTEM_SERIF: &str = "Times New Roman";
+// real family names: the text system knows no generic ones ("serif", "monospace")
+#[cfg(target_os = "windows")]
+const PLATFORM: (&str, &str) = ("Times New Roman", "Consolas");
+#[cfg(target_os = "macos")]
+const PLATFORM: (&str, &str) = ("Times New Roman", "Menlo");
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const PLATFORM: (&str, &str) = ("DejaVu Serif", "DejaVu Sans Mono");
+
+/// Fixed-width family for paths, hashes and logs.
+pub fn mono() -> SharedString {
+    SharedString::new_static(PLATFORM.1)
+}
 
 /// Registers the embedded fonts; call once at startup.
 pub fn register(cx: &App) {
-    let fonts = FONTS.iter().map(|bytes| Cow::Borrowed(*bytes)).collect();
+    let fonts = EMBEDDED.iter().map(|(_, bytes)| Cow::Borrowed(*bytes)).collect();
     if let Err(error) = cx.text_system().add_fonts(fonts) {
         log::error!("could not register the embedded fonts: {error:#}");
     }
 }
 
-/// The family to draw a theme's font with, from a name or a CSS font stack.
-// unknown names (Inter) fall through to the system UI font
-pub fn resolve_family(stack: &str) -> SharedString {
-    for entry in stack.split(',') {
-        let name = entry.trim().trim_matches(|c| c == '\'' || c == '"').trim();
-        if let Some(family) = EMBEDDED_FAMILIES
-            .iter()
-            .find(|family| family.eq_ignore_ascii_case(name))
-        {
-            return SharedString::new_static(family);
-        }
-        match name.to_ascii_lowercase().as_str() {
-            "serif" | "ui-serif" => return SharedString::new_static(SYSTEM_SERIF),
-            "system-ui" | "ui-sans-serif" | "sans-serif" | "-apple-system" | "blinkmacsystemfont" => {
-                return SharedString::new_static(SYSTEM_UI);
-            }
-            _ => {}
-        }
-    }
-    SharedString::new_static(SYSTEM_UI)
+/// The family to draw a theme's font with; names not embedded (Inter) give the system one.
+pub fn resolve_family(name: &str) -> SharedString {
+    let family = match EMBEDDED.iter().find(|(family, _)| *family == name) {
+        Some((family, _)) => family,
+        None if name == "serif" => PLATFORM.0,
+        None => SYSTEM_UI,
+    };
+    SharedString::new_static(family)
 }
 
 #[cfg(test)]
@@ -58,21 +63,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stacks_resolve_to_embedded_or_system_fonts() {
+    fn theme_fonts_resolve() {
         assert_eq!(resolve_family("Quicksand"), "Quicksand");
-        assert_eq!(resolve_family("'Space Grotesk', sans-serif"), "Space Grotesk");
+        assert_eq!(resolve_family("Space Grotesk"), "Space Grotesk");
         assert_eq!(resolve_family("system-ui"), SYSTEM_UI);
-        assert_eq!(resolve_family("Inter, ui-sans-serif, system-ui"), SYSTEM_UI);
         assert_eq!(resolve_family("Inter"), SYSTEM_UI);
-        assert_eq!(resolve_family("serif"), SYSTEM_SERIF);
-        assert_eq!(resolve_family("'Abril Fatface', cursive"), "Abril Fatface");
-        assert_eq!(resolve_family(""), SYSTEM_UI);
+        assert_eq!(resolve_family("serif"), PLATFORM.0);
     }
 
     #[test]
     fn embedded_fonts_are_truetype() {
-        for bytes in FONTS {
-            assert_eq!(&bytes[..4], &[0, 1, 0, 0]);
+        for (family, bytes) in EMBEDDED {
+            assert_eq!(&bytes[..4], &[0, 1, 0, 0], "{family}");
         }
     }
 }

@@ -34,7 +34,7 @@ mod tests {
     use super::*;
     use crate::{
         activity::{ActivityArea, start_job},
-        test_support::open_blank,
+        test_support::{frame, open_blank},
     };
     use gpui_kit as gpui;
     use gpui_kit::{AppContext as _, TestAppContext, Tiling, test::TestWindowExt as _};
@@ -67,19 +67,13 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         // asked first, window kept
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             assert!(window.find("dialog").visible());
             window.click("dialog-cancel", cx);
-        })
-        .unwrap();
+        });
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
-        cx.update(|cx| {
-            let jobs = crate::activity::jobs(cx);
-            jobs.close_answered();
-            job.end(cx);
-        });
+        cx.update(|cx| job.end(cx));
 
         // nothing runs: closes at once
         cx.update_window(handle.into(), |_, window, cx| close_clicked(window, cx))

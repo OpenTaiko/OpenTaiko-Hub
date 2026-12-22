@@ -1,29 +1,33 @@
-//! Toasts on the component notification layer, bottom centre.
+//! Toasts on the component notification layer.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::HashMap,
-    path::PathBuf,
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AsyncApp, ClipboardItem, Global, IntoElement as _, ParentElement as _,
-    SharedString, Styled as _, Window,
+    SharedString, Styled as _, Task, Window,
     component::{
-        IconName, WindowExt as _, h_flex,
+        Icon, IconName, WindowExt as _, h_flex,
         notification::{Notification, NotificationType},
     },
     prelude::FluentBuilder as _,
+    relative,
 };
 
 use crate::{
+    browser::open_folder,
     components::{
         WindowCallback,
         button::{ButtonKind, hub_button},
     },
     i18n::{LocaleFonts as _, plain_text, t},
+    state::backend,
+    theme::{HubThemeExt as _, Palette},
 };
 
 /// Kind of a toast, which sets its icon.
@@ -38,8 +42,8 @@ pub enum ToastKind {
 /// An extra button on an error toast.
 #[derive(Clone)]
 pub struct ToastAction {
-    pub label: SharedString,
-    pub run: WindowCallback,
+    label: SharedString,
+    run: WindowCallback,
 }
 
 impl ToastAction {
@@ -50,21 +54,20 @@ impl ToastAction {
         }
     }
 
-    /// Opens the log folder set with [`set_log_folder`].
     pub fn open_log_folder() -> Self {
         Self::new(t("toast.open_logs"), |_, cx| {
-            if let Some(folder) = cx.try_global::<LogFolder>().and_then(|f| f.0.clone()) {
-                crate::components::instance_bar::open_folder(folder, cx);
+            if let Some(folder) = backend(cx).log_dir.clone() {
+                open_folder(folder, cx);
             }
         })
     }
 }
 
-/// A toast to show; build with [`Toast::info`] ... and the setters.
+/// A toast for [`show_toast`].
 #[derive(Clone)]
 pub struct Toast {
-    kind: ToastKind,
-    message: SharedString,
+    pub(crate) kind: ToastKind,
+    pub(crate) message: SharedString,
     duration: Option<Duration>,
     details: Option<String>,
     action: Option<ToastAction>,
@@ -72,11 +75,11 @@ pub struct Toast {
 }
 
 impl Toast {
-    fn new(kind: ToastKind, message: impl Into<SharedString>) -> Self {
+    fn new(kind: ToastKind, message: impl Into<SharedString>, secs: u64) -> Self {
         Self {
             kind,
             message: message.into(),
-            duration: Some(Duration::from_secs(5)),
+            duration: Some(Duration::from_secs(secs)),
             details: None,
             action: None,
             key: None,
@@ -85,22 +88,22 @@ impl Toast {
 
     /// Shown 5 s unless changed.
     pub fn info(message: impl Into<SharedString>) -> Self {
-        Self::new(ToastKind::Info, message)
+        Self::new(ToastKind::Info, message, 5)
     }
 
     /// Shown 4 s.
     pub fn success(message: impl Into<SharedString>) -> Self {
-        Self::new(ToastKind::Success, message).duration(Duration::from_secs(4))
+        Self::new(ToastKind::Success, message, 4)
     }
 
-    /// Shown 6 s.
+    /// Shown 6 s; the same one again restarts it.
     pub fn warning(message: impl Into<SharedString>) -> Self {
-        Self::new(ToastKind::Warning, message).duration(Duration::from_secs(6))
+        Self::new(ToastKind::Warning, message, 6)
     }
 
     /// Stays until dismissed, with a copy button for its details.
     pub fn error(message: impl Into<SharedString>) -> Self {
-        Self::new(ToastKind::Error, message).sticky()
+        Self::new(ToastKind::Error, message, 0).sticky()
     }
 
     pub fn duration(mut self, duration: Duration) -> Self {
@@ -120,7 +123,6 @@ impl Toast {
         self
     }
 
-    /// An extra button (errors).
     pub fn action(mut self, action: ToastAction) -> Self {
         self.action = Some(action);
         self
@@ -131,154 +133,113 @@ impl Toast {
         self.key = Some(key.into());
         self
     }
+
+    /// The key when a repeat replaces this toast.
+    fn repeat_key(&self) -> Option<SharedString> {
+        self.key.clone().or_else(|| match self.kind {
+            ToastKind::Error | ToastKind::Warning => Some(format!("{:?}: {}", self.kind, self.message).into()),
+            ToastKind::Info | ToastKind::Success => None,
+        })
+    }
 }
 
-/// Folder the "open log folder" action opens; set by startup.
-#[derive(Default)]
-pub struct LogFolder(pub Option<PathBuf>);
-
-impl Global for LogFolder {}
-
-/// Sets the folder [`ToastAction::open_log_folder`] opens.
-pub fn set_log_folder(folder: PathBuf, cx: &mut App) {
-    cx.set_global(LogFolder(Some(folder)));
-}
-
-/// The window toasts go to when no window is at hand.
+/// The window toasts go to.
 struct MainWindow(AnyWindowHandle);
 
 impl Global for MainWindow {}
 
-/// Sets the window [`push_toast_later`] uses; done when the window opens.
+/// Done when the window opens.
 pub fn set_main_window(handle: AnyWindowHandle, cx: &mut App) {
     cx.set_global(MainWindow(handle));
 }
 
-/// The main window, once it opened.
 pub fn main_window(cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<MainWindow>().map(|w| w.0)
 }
 
-/// Toasts on screen per message, so a repeat replaces instead of stacking.
+/// Timers of the toasts a repeat replaces; dropping one stops it.
 #[derive(Default)]
-struct Shown {
-    errors: HashMap<String, SharedString>,
-    warnings: HashMap<String, SharedString>,
-    count: u64,
-}
+struct HideTimers(HashMap<SharedString, Task<()>>);
 
-thread_local! {
-    static SHOWN: RefCell<Shown> = RefCell::new(Shown::default());
-}
+impl Global for HideTimers {}
 
 /// Notification id type of Hub toasts.
 struct HubToast;
 
-/// Short stable key of a message (FNV-1a, base 36).
-fn message_key(message: &str) -> String {
-    let mut hash: u32 = 0x811c9dc5;
-    for unit in message.encode_utf16() {
-        hash = (hash ^ unit as u32).wrapping_mul(0x01000193);
-    }
-    let mut n = hash;
-    let mut digits = Vec::new();
-    loop {
-        digits.push(std::char::from_digit(n % 36, 36).unwrap_or('0'));
-        n /= 36;
-        if n == 0 {
-            break;
-        }
-    }
-    digits.iter().rev().collect()
-}
-
-/// The notification key for a toast, and the key it replaces.
-fn assign_key(toast: &Toast) -> (SharedString, Option<SharedString>) {
-    if let Some(key) = &toast.key {
-        return (key.clone(), None);
-    }
-    let message = toast.message.to_string();
-    SHOWN.with_borrow_mut(|shown| {
-        shown.count += 1;
-        let fresh: SharedString = format!("{}-{}", message_key(&message), shown.count).into();
-        match toast.kind {
-            // same error again: update the toast shown
-            ToastKind::Error => {
-                let key = shown.errors.entry(message).or_insert(fresh).clone();
-                (key, None)
-            }
-            // same warning again: a new toast with its full time
-            ToastKind::Warning => {
-                let old = shown.warnings.insert(message, fresh.clone());
-                (fresh, old)
-            }
-            _ => (fresh, None),
-        }
-    })
-}
-
-fn forget(kind: ToastKind, message: &str, key: &SharedString) {
-    SHOWN.with_borrow_mut(|shown| {
-        let map = match kind {
-            ToastKind::Error => &mut shown.errors,
-            ToastKind::Warning => &mut shown.warnings,
-            _ => return,
+/// Shows a toast in the main window after the current update.
+pub fn show_toast(cx: &mut App, toast: Toast) {
+    cx.defer(move |cx| {
+        let Some(handle) = main_window(cx) else {
+            log::warn!("toast before the window opened: {}", toast.message);
+            return;
         };
-        if map.get(message) == Some(key) {
-            map.remove(message);
-        }
+        handle.update(cx, |_, window, cx| push_toast(window, cx, toast)).ok();
     });
 }
 
-/// Shows a toast in `window` and logs errors and warnings.
-pub fn push_toast(window: &mut Window, cx: &mut App, toast: Toast) {
+/// Shows a toast in `window` and logs it.
+pub(crate) fn push_toast(window: &mut Window, cx: &mut App, toast: Toast) {
     let plain = plain_text(&toast.message);
-    match toast.kind {
-        ToastKind::Error => match &toast.details {
-            Some(details) => log::error!("{plain} ({details})"),
-            None => log::error!("{plain}"),
-        },
-        ToastKind::Warning => log::warn!("{plain}"),
-        _ => log::info!("{plain}"),
-    }
+    let kind = match toast.kind {
+        ToastKind::Error => {
+            match &toast.details {
+                Some(details) => log::error!("{plain} ({details})"),
+                None => log::error!("{plain}"),
+            }
+            NotificationType::Error
+        }
+        ToastKind::Warning => {
+            log::warn!("{plain}");
+            NotificationType::Warning
+        }
+        ToastKind::Success => {
+            log::info!("{plain}");
+            NotificationType::Success
+        }
+        ToastKind::Info => {
+            log::info!("{plain}");
+            NotificationType::Info
+        }
+    };
 
-    let (key, replaced) = assign_key(&toast);
-    if let Some(old) = replaced {
-        window.remove_notification1::<HubToast>(old, cx);
-    }
-
-    let kind = toast.kind;
-    let message = toast.message.to_string();
-    let forget_key = key.clone();
+    let repeat_key = toast.repeat_key();
+    let key = repeat_key.clone().unwrap_or_else(|| {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        format!("toast-{}", COUNT.fetch_add(1, Ordering::Relaxed)).into()
+    });
     let mut note = Notification::new()
         .id1::<HubToast>(key.clone())
-        .with_type(match kind {
-            ToastKind::Info => NotificationType::Info,
-            ToastKind::Success => NotificationType::Success,
-            ToastKind::Warning => NotificationType::Warning,
-            ToastKind::Error => NotificationType::Error,
-        })
         .message(plain.clone())
         .locale_fonts()
-        .autohide(false)
-        .on_close(move |_, _| forget(kind, &message, &forget_key));
-
-    if kind == ToastKind::Error {
-        let details = toast.details.clone().unwrap_or(plain);
-        let action = toast.action.clone();
+        .line_height(relative(1.5))
+        .autohide(false);
+    if toast.kind == ToastKind::Error {
+        let hub = cx.hub_theme();
+        let (fill, text) = (hub.shade(Palette::Error, 500), hub.contrast_on(Palette::Error, 500));
+        note = note
+            .bg(fill)
+            .border_color(fill)
+            .text_color(text)
+            .icon(Icon::new(IconName::CircleX).text_color(text));
+        let details = toast.details.unwrap_or(plain);
+        let action = toast.action;
         let copied = Rc::new(Cell::new(false));
         note = note.content(move |_, _, cx| error_actions(&details, action.as_ref(), &copied, cx));
+    } else {
+        note = note.with_type(kind);
     }
     window.push_notification(note, cx);
 
     if let Some(duration) = toast.duration {
-        window
-            .spawn(cx, async move |cx| {
-                cx.background_executor().timer(duration).await;
-                cx.update(|window, cx| window.remove_notification1::<HubToast>(key, cx))
-                    .ok();
-            })
-            .detach();
+        let hide = window.spawn(cx, async move |cx| {
+            cx.background_executor().timer(duration).await;
+            cx.update(|window, cx| window.remove_notification1::<HubToast>(key, cx))
+                .ok();
+        });
+        match repeat_key {
+            Some(key) => drop(cx.default_global::<HideTimers>().0.insert(key, hide)),
+            None => hide.detach(),
+        }
     }
 }
 
@@ -294,6 +255,7 @@ fn error_actions(
     let flag = copied.clone();
     let text = details.to_string();
     h_flex()
+        .flex_wrap()
         .gap_2()
         .mt_2()
         .when_some(action, |row, action| {
@@ -325,113 +287,59 @@ fn error_actions(
         .into_any_element()
 }
 
-/// Shows a toast in the main window after the current update; no window needed.
-pub fn push_toast_later(cx: &mut App, toast: Toast) {
-    cx.defer(move |cx| {
-        let Some(handle) = main_window(cx) else {
-            log::warn!("toast before the window opened: {}", toast.message);
-            return;
-        };
-        handle.update(cx, |_, window, cx| push_toast(window, cx, toast)).ok();
-    });
-}
-
-/// Error toast (`TriggerError`): stays, logs, copy button for `details`.
-pub fn toast_error(window: &mut Window, cx: &mut App, message: impl Into<SharedString>) {
-    push_toast(window, cx, Toast::error(message));
-}
-
-/// Warning toast (`TriggerWarning`): 6 s, a repeat restarts it.
-pub fn toast_warning(window: &mut Window, cx: &mut App, message: impl Into<SharedString>) {
-    push_toast(window, cx, Toast::warning(message));
-}
-
-/// Success toast (`TriggerSuccess`): 4 s.
-pub fn toast_success(window: &mut Window, cx: &mut App, message: impl Into<SharedString>) {
-    push_toast(window, cx, Toast::success(message));
-}
-
-/// Info toast: 5 s.
-pub fn toast_info(window: &mut Window, cx: &mut App, message: impl Into<SharedString>) {
-    push_toast(window, cx, Toast::info(message));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn message_keys_are_stable_and_short() {
-        assert_eq!(message_key("abc"), message_key("abc"));
-        assert_ne!(message_key("abc"), message_key("abd"));
-        assert!(
-            message_key("a long message with spaces")
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric())
-        );
-    }
-
-    #[test]
-    fn repeats_replace_or_restart() {
-        let first = assign_key(&Toast::error("same"));
-        let second = assign_key(&Toast::error("same"));
-        assert_eq!(first.0, second.0);
-
-        let w1 = assign_key(&Toast::warning("w"));
-        let w2 = assign_key(&Toast::warning("w"));
-        assert_ne!(w1.0, w2.0);
-        assert_eq!(w2.1, Some(w1.0));
-
-        forget(ToastKind::Error, "same", &first.0);
-        let third = assign_key(&Toast::error("same"));
-        assert_ne!(third.0, first.0);
-
-        let keyed = assign_key(&Toast::info("x").key("hub-closing"));
-        assert_eq!(keyed.0, "hub-closing");
-    }
-}
-
-#[cfg(test)]
-mod window_tests {
-    use super::*;
+    use crate::test_support::{frame, open_blank};
     use gpui_kit as gpui;
-    use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
+    use gpui_kit::{TestAppContext, WindowHandle, component::Root, test::TestWindowExt as _};
+
+    fn shown(cx: &mut TestAppContext, handle: WindowHandle<Root>) -> usize {
+        frame(cx, handle, |window, cx| window.notifications(cx).len())
+    }
 
     #[gpui::test]
     fn error_toasts_copy_their_details(cx: &mut TestAppContext) {
-        let handle = crate::test_support::open_blank(cx);
-        cx.update_window(handle.into(), |_, window, cx| {
-            push_toast(window, cx, Toast::error("Failed<br>badly").details("raw details"));
-        })
-        .unwrap();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        let handle = open_blank(cx);
+        cx.update(|cx| show_toast(cx, Toast::error("Failed<br>badly").details("raw details")));
+        frame(cx, handle, |window, cx| {
             assert!(window.find("notification").visible());
             window.click("toast-copy", cx);
             let copied = cx.read_from_clipboard().and_then(|item| item.text());
             assert_eq!(copied.as_deref(), Some("raw details"));
-        })
-        .unwrap();
+        });
     }
 
     #[gpui::test]
     fn timed_toasts_go_away(cx: &mut TestAppContext) {
-        let handle = crate::test_support::open_blank(cx);
-        cx.update_window(handle.into(), |_, window, cx| {
-            push_toast(window, cx, Toast::success("done"));
-        })
-        .unwrap();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.find("notification").visible());
-        })
-        .unwrap();
+        let handle = open_blank(cx);
+        cx.update(|cx| show_toast(cx, Toast::success("done")));
+        assert_eq!(shown(cx, handle), 1);
         cx.executor().advance_clock(Duration::from_secs(5));
         cx.run_until_parked();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("notification").is_none());
-        })
-        .unwrap();
+        assert_eq!(shown(cx, handle), 0);
+    }
+
+    #[gpui::test]
+    fn a_repeat_replaces_errors_and_restarts_warnings(cx: &mut TestAppContext) {
+        let handle = open_blank(cx);
+        for _ in 0..2 {
+            cx.update(|cx| {
+                show_toast(cx, Toast::error("same"));
+                show_toast(cx, Toast::warning("same"));
+                show_toast(cx, Toast::success("same"));
+            });
+            cx.executor().advance_clock(Duration::from_secs(3));
+            cx.run_until_parked();
+        }
+        // the first success timed out
+        assert_eq!(shown(cx, handle), 3);
+        // past the first warning's time, not the second's
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(shown(cx, handle), 2);
+        cx.executor().advance_clock(Duration::from_secs(4));
+        cx.run_until_parked();
+        assert_eq!(shown(cx, handle), 1);
     }
 }

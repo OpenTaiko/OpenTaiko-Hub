@@ -1,4 +1,4 @@
-//! Card container (`.card`) and section headings (h1, h2, h3).
+//! Card container and section headings.
 
 use gpui_kit::{App, BoxShadow, Div, FontWeight, SharedString, Styled as _, div, point, prelude::*, px};
 
@@ -19,7 +19,6 @@ pub fn card(cx: &App) -> Div {
         }])
 }
 
-/// A horizontal rule (`hr`).
 pub fn divider(cx: &App) -> Div {
     div().w_full().h(px(1.)).bg(cx.hub_theme().divider())
 }

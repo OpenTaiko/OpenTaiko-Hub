@@ -1,44 +1,11 @@
 //! Songs dialogs and panels.
 
-use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, IntoElement as _, ParentElement as _, Styled as _, Subscription,
-    Window, div, px,
-};
+use gpui_kit::{AnyElement, App, Context, IntoElement as _, Window};
 use hub_model::types::Course;
 
 use super::{
-    SongsPage,
-    audio_player::{AudioPlayer, SongAudio},
-    detail::PANEL_W,
-    folder_detail::{FolderDetail, FolderDetailEvent, FolderNode, FolderProps},
-    migration::open_migration,
-    name_prompt::{NamePrompt, open_name_prompt},
-    songs_base,
+    SongsPage, audio_player::SongAudio, base_or_toast, migration::open_migration, name_prompt::open_name_prompt,
 };
-use crate::{components::push_toast_later, errors::error_toast, i18n::t};
-
-/// The player and the folder panel, made once with the page.
-pub(super) fn make_views(
-    window: &mut Window,
-    cx: &mut Context<SongsPage>,
-) -> (Entity<AudioPlayer>, Entity<FolderDetail>, Subscription) {
-    let player = cx.new(|cx| AudioPlayer::new(window, cx));
-    let folder = cx.new(|cx| FolderDetail::new(window, cx));
-    let subscription = cx.subscribe_in(
-        &folder,
-        window,
-        |this: &mut SongsPage, _, event: &FolderDetailEvent, window, cx| match event.clone() {
-            FolderDetailEvent::SaveBox(text) => this.save_box_def(text, cx),
-            FolderDetailEvent::OpenFolder(rel) => this.open_genre_folder(&rel, cx),
-            FolderDetailEvent::GetFolder(rel) => this.download_folder(&rel, cx),
-            FolderDetailEvent::NewFolder(rel) => this.new_folder(rel, window, cx),
-            FolderDetailEvent::Delete(rel) => this.delete_folder(&rel, window, cx),
-            FolderDetailEvent::PickArchives(rel) => this.pick_archives(rel, cx),
-            FolderDetailEvent::PickJacket(rel) => this.pick_jacket(rel, cx),
-        },
-    );
-    (player, folder, subscription)
-}
 
 impl SongsPage {
     /// What the player should hold for the selection; None stops it.
@@ -76,50 +43,20 @@ impl SongsPage {
             .then(|| self.player.clone().into_any_element())
     }
 
-    /// Panel of the selected folder.
-    pub(super) fn render_folder_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let node = self.selected_folder_node().map(FolderNode::from).unwrap_or_default();
-        let props = FolderProps {
-            node,
-            box_text: self.box_text.clone(),
-            box_file_exists: self.box_file_exists,
-            saving: self.saving_box,
-            busy: self.bulk_busy || self.song_busy() || self.scanning,
-            drop_active: self.drop_active,
-            importing: self.importing,
-            scanning: self.scanning,
-            jacket: self.folder_jacket.clone(),
-        };
-        self.folder_detail
-            .update(cx, |panel, cx| panel.set_props(props, window, cx));
-        div()
-            .flex_none()
-            .w(px(PANEL_W))
-            .h_full()
-            .child(self.folder_detail.clone())
-            .into_any_element()
-    }
-
     /// Unsaved folder settings, which a new selection would drop.
-    pub(super) fn has_unsaved_edits(&self, cx: &gpui_kit::App) -> bool {
-        self.selected_folder.is_some() && self.folder_detail.read(cx).is_unsaved(cx)
+    pub(super) fn has_unsaved_edits(&self, cx: &App) -> bool {
+        self.selected_folder_node().is_some_and(|node| node.on_disk) && self.box_editor.read(cx).is_unsaved()
     }
 
     pub(super) fn discard_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.folder_detail.update(cx, |panel, cx| panel.discard(window, cx));
+        self.box_editor.update(cx, |editor, cx| editor.discard(window, cx));
     }
 
     /// Asks for the name of a new folder under `parent_rel`, then creates it.
     pub fn new_folder(&mut self, parent_rel: String, window: &mut Window, cx: &mut Context<Self>) {
         let page = cx.entity().downgrade();
-        let prompt = NamePrompt {
-            title: t("songs.folder.new_folder"),
-            label: t("songs.folder.new_prompt"),
-            placeholder: t("songs.folder.new_placeholder"),
-            confirm: t("songs.folder.create"),
-            taken: self.taken_under(&parent_rel),
-        };
-        open_name_prompt(window, cx, prompt, move |name, window, cx| {
+        let taken = self.taken_under(&parent_rel);
+        open_name_prompt(window, cx, taken, move |name, window, cx| {
             let parent = parent_rel.clone();
             page.update(cx, |this, cx| this.create_folder(parent, name, window, cx))
                 .ok();
@@ -136,12 +73,8 @@ impl SongsPage {
         else {
             return;
         };
-        let global = match songs_base(cx) {
-            Ok(global) => global,
-            Err(error) => {
-                push_toast_later(cx, error_toast("songs.migrate.error", &error));
-                return;
-            }
+        let Some(global) = base_or_toast("songs.migrate.error", cx) else {
+            return;
         };
         self.migration_open = true;
         cx.notify();

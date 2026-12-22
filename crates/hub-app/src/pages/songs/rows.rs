@@ -1,15 +1,13 @@
-//! Library list rows (old `CollectionBar`, `SongRow`, `SongRowHeader`).
+//! Library list rows.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::HashSet;
 
 use gpui_kit::{
-    AnyElement, App, Hsla, Image, InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, WeakEntity,
+    AnyElement, App, Context, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
+    KeyDownEvent, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, TestSupportExt as _, Window,
     assets::IconName,
-    component::{Disableable as _, Icon, h_flex, tooltip::Tooltip, v_flex},
+    component::{Disableable as _, Icon, button::Button, h_flex, v_flex},
     div, img,
     prelude::*,
     px, relative,
@@ -17,23 +15,26 @@ use gpui_kit::{
 use hub_model::{
     format::format_size,
     levels::format_level,
-    library::{CollectionKind, EntryStatus, LibraryEntry, LibraryFolder, MAIN_COURSES, vault_slots},
+    library::{CollectionKind, EntryStatus, LibraryEntry, LibraryFolder, vault_slots},
     types::Course,
 };
 
 use super::SongsPage;
 use crate::{
-    components::{ButtonKind, hub_button},
+    components::{ButtonKind, hub_button, pressable, tip},
     i18n::{t, t_args},
     theme::{HubThemeExt as _, Palette, rgb},
 };
 
 /// Indent per nesting level.
 const INDENT: f32 = 14.;
-/// Width of the state column (`.state`).
+/// Width of the state column.
 const STATE_W: f32 = 144.;
 /// Width of a level cell.
 const CELL_W: f32 = 34.;
+const CELL_GAP: f32 = 2.;
+/// The five level columns.
+const CELLS_W: f32 = 5. * CELL_W + 4. * CELL_GAP;
 
 /// What a collection bar shows of its folder.
 #[derive(Clone, Debug)]
@@ -57,7 +58,7 @@ impl CollectionInfo {
         Self {
             rel_path: node.rel_path.clone(),
             label: node.label.clone(),
-            raw_name: node.raw_name.clone(),
+            raw_name: node.name.clone(),
             kind: node.kind,
             installed_count: node.installed_count,
             total_count: node.total_count,
@@ -112,7 +113,6 @@ impl Row {
     }
 }
 
-/// The rows of a library view.
 // only one top collection is open; nested ones by `sub_open`
 pub fn build_rows(view: &LibraryFolder, open: Option<&str>, sub_open: &HashSet<String>) -> Vec<Row> {
     let mut rows = Vec::new();
@@ -173,20 +173,6 @@ pub fn splice_range(old: &[String], new: &[String]) -> (std::ops::Range<usize>, 
         .take_while(|(a, b)| a == b)
         .count();
     (prefix..old.len() - suffix, new.len() - prefix - suffix)
-}
-
-/// What every row reads while drawing.
-pub struct RowCtx {
-    pub page: WeakEntity<SongsPage>,
-    pub selected_key: Option<String>,
-    pub selected_folder: Option<String>,
-    pub progress: HashMap<String, f64>,
-    /// Scanning or a bulk run owns the list.
-    pub disabled: bool,
-    /// A folder run needs exclusivity; single songs do not.
-    pub bulk_disabled: bool,
-    pub art: HashMap<String, Arc<Image>>,
-    pub locale: &'static str,
 }
 
 /// Light or dark shade of a fixed colour.
@@ -264,28 +250,43 @@ pub fn mark_color(installed: bool, status: EntryStatus, cx: &App) -> Hsla {
 }
 
 /// A slim bar of `percent`.
-pub fn mini_bar(percent: f64, height: f32, cx: &App) -> AnyElement {
-    let hub = cx.hub_theme();
+pub fn mini_bar(percent: f64, height: f32, fill: Hsla, cx: &App) -> Div {
     div()
-        .w_full()
         .h(px(height))
         .rounded_full()
         .overflow_hidden()
-        .bg(hub.shade(Palette::Surface, 500).opacity(0.35))
+        .bg(cx.hub_theme().shade(Palette::Surface, 500).opacity(0.35))
         .child(
             div()
                 .h_full()
                 .w(relative((percent.clamp(0., 100.) / 100.) as f32))
-                .bg(hub.shade(Palette::Primary, 500)),
+                .bg(fill),
         )
-        .into_any_element()
 }
 
-fn tooltip_text(text: SharedString) -> impl Fn(&mut gpui_kit::Window, &mut App) -> gpui_kit::AnyView {
-    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+/// "Get" button with the download size in lighter type.
+pub fn get_button(id: impl Into<ElementId>, label: SharedString, size_mb: f64, cx: &App) -> Button {
+    let size = div()
+        .flex_none()
+        .opacity(0.85)
+        .font_weight(FontWeight::NORMAL)
+        .child(format_size(size_mb, hub_i18n::locale()));
+    hub_button(id, ButtonKind::Green, cx)
+        .icon(IconName::Download)
+        .label(label)
+        .child(size)
 }
 
-fn level_cell(id: SharedString, text: String, colors: (Hsla, Hsla), tip: SharedString) -> AnyElement {
+/// Indents a row; a block, so its content fills the list.
+fn indented(depth: usize) -> Div {
+    div().pl(px(INDENT * depth as f32))
+}
+
+fn dot(color: Hsla) -> Div {
+    div().flex_none().size(px(8.)).rounded_full().bg(color)
+}
+
+fn level_cell(id: SharedString, text: String, colors: (Hsla, Hsla), hint: SharedString) -> AnyElement {
     div()
         .id(id)
         .flex_none()
@@ -295,10 +296,10 @@ fn level_cell(id: SharedString, text: String, colors: (Hsla, Hsla), tip: SharedS
         .bg(colors.0)
         .text_color(colors.1)
         .text_size(px(11.5))
-        .font_weight(gpui_kit::FontWeight::BOLD)
+        .font_weight(FontWeight::BOLD)
         .text_center()
         .child(text)
-        .tooltip(tooltip_text(tip))
+        .tooltip(tip(hint))
         .into_any_element()
 }
 
@@ -347,7 +348,7 @@ pub fn level_cells(entry: &LibraryEntry, ix: usize, cx: &App) -> Vec<AnyElement>
         }
         return cells;
     }
-    MAIN_COURSES
+    Course::MAIN
         .iter()
         .enumerate()
         .map(|(i, course)| match levels.get(course) {
@@ -361,25 +362,59 @@ pub fn level_cells(entry: &LibraryEntry, ix: usize, cx: &App) -> Vec<AnyElement>
         .collect()
 }
 
-impl RowCtx {
-    /// Draws row `ix`.
-    pub fn render(&self, row: &Row, ix: usize, cx: &App) -> AnyElement {
-        match row {
-            Row::Collection { info, depth, open } => self.collection(info, *depth, *open, ix, cx),
-            Row::Empty { depth, .. } => div()
-                .pl(px(INDENT * *depth as f32 + 8.))
-                .py_1()
-                .text_size(px(12.8))
-                .opacity(0.6)
-                .child(t("songs.tree.nothing_here"))
+impl SongsPage {
+    pub(super) fn render_row(&self, ix: usize, window: &Window, cx: &Context<Self>) -> AnyElement {
+        match &self.rows[ix] {
+            Row::Collection { info, depth, open } => self.collection(info, *depth, *open, ix, window, cx),
+            Row::Empty { depth, .. } => indented(*depth)
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(12.8))
+                        .opacity(0.6)
+                        .child(t("songs.tree.nothing_here")),
+                )
                 .into_any_element(),
-            Row::Header { depth, .. } => header_row(*depth, ix, cx),
+            Row::Header { depth, .. } => header_row(*depth, ix),
             Row::Song { entry, depth } => self.song(entry, *depth, ix, cx),
-            Row::AddFolder => self.add_folder(cx),
+            Row::AddFolder => self.add_folder(ix, cx),
         }
     }
 
-    fn collection(&self, info: &CollectionInfo, depth: usize, open: bool, ix: usize, cx: &App) -> AnyElement {
+    /// Up and down go from row to row and scroll; tab leaves the list after the rows in view.
+    pub(super) fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let down = match event.keystroke.key.as_str() {
+            "down" => true,
+            "up" => false,
+            _ => return,
+        };
+        let Some(at) = self.row_focus.iter().position(|focus| focus.is_focused(window)) else {
+            return;
+        };
+        let takes_focus = |ix: &usize| !matches!(self.rows[*ix], Row::Header { .. } | Row::Empty { .. });
+        let next = if down {
+            (at + 1..self.rows.len()).find(takes_focus)
+        } else {
+            (0..at).rev().find(takes_focus)
+        };
+        cx.stop_propagation();
+        if let Some(next) = next {
+            self.list.scroll_to_reveal_item(next);
+            window.focus(&self.row_focus[next], cx);
+            cx.notify();
+        }
+    }
+
+    fn collection(
+        &self,
+        info: &CollectionInfo,
+        depth: usize,
+        open: bool,
+        ix: usize,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let hub = cx.hub_theme();
         let surface = hub.shade(Palette::Surface, 500);
         let primary = hub.shade(Palette::Primary, 500);
@@ -391,17 +426,15 @@ impl RowCtx {
             (info.installed_count as f64 / info.total_count as f64 * 100.).round()
         };
         let art_size = if depth > 0 { 28. } else { 40. };
-        let art = super::art::genre_art_url(&info.rel_path).and_then(|url| self.art.get(&url).cloned());
+        let art = super::art::genre_art_url(&info.rel_path).and_then(|url| self.art.get(&url));
 
-        let rel = info.rel_path.clone();
-        let page = self.page.clone();
         let open_button = h_flex()
             .id(SharedString::from(format!("collection-open-{}", info.rel_path)))
             .flex_1()
             .min_w_0()
             .items_center()
             .gap(px(10.))
-            .cursor_pointer()
+            .rounded(px(6.))
             .child(
                 Icon::new(if open {
                     IconName::ChevronDown
@@ -444,7 +477,7 @@ impl RowCtx {
                     .min_w_0()
                     .child(
                         div()
-                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .font_weight(FontWeight::BOLD)
                             .text_size(px(14.7))
                             .truncate()
                             .child(info.label.clone()),
@@ -465,50 +498,38 @@ impl RowCtx {
                     .ml_3()
                     .text_size(px(12.8))
                     .whitespace_nowrap()
-                    .when(complete, |this| this.font_weight(gpui_kit::FontWeight::BOLD))
+                    .when(complete, |this| this.font_weight(FontWeight::BOLD))
                     .when(!complete, |this| this.opacity(0.9))
                     .child(t_args(
                         "songs.tree.installed_of",
                         &[
-                            ("installed", (info.installed_count as f64).into()),
-                            ("total", (info.total_count as f64).into()),
+                            ("installed", info.installed_count.into()),
+                            ("total", info.total_count.into()),
                         ],
                     )),
-            )
-            .on_click(move |_, window, cx| {
-                let rel = rel.clone();
-                page.update(cx, |this, cx| this.toggle_collection(&rel, depth, window, cx))
-                    .ok();
-            })
+            );
+        let rel = info.rel_path.clone();
+        let toggle = cx.listener(move |this, _, window, cx| this.toggle_collection(&rel, depth, window, cx));
+        let open_button = pressable(open_button, toggle, cx)
+            .track_focus(&self.row_focus[ix])
             .test_support();
 
         let mut actions = h_flex().flex_none().gap_1();
         if info.pending_count > 0 {
             let rel = info.rel_path.clone();
-            let page = self.page.clone();
             actions = actions.child(
-                hub_button(
+                get_button(
                     SharedString::from(format!("collection-get-{}", info.rel_path)),
-                    ButtonKind::Green,
+                    t_args("songs.tree.get_n", &[("count", info.pending_count.into())]),
+                    info.pending_mb,
                     cx,
                 )
-                .icon(IconName::Download)
-                .label(format!(
-                    "{} {}",
-                    t_args("songs.tree.get_n", &[("count", (info.pending_count as f64).into())]),
-                    format_size(info.pending_mb, self.locale)
-                ))
-                .disabled(self.bulk_disabled)
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    let rel = rel.clone();
-                    page.update(cx, |this, cx| this.download_view_folder(&rel, cx)).ok();
-                }),
+                .disabled(self.bulk_disabled())
+                .on_click(cx.listener(move |this, _, _, cx| this.download_view_folder(&rel, cx))),
             );
         }
         if info.exists_locally {
             let rel = info.rel_path.clone();
-            let page = self.page.clone();
             actions = actions.child(
                 hub_button(
                     SharedString::from(format!("collection-folder-{}", info.rel_path)),
@@ -517,11 +538,7 @@ impl RowCtx {
                 )
                 .icon(IconName::FolderOpen)
                 .tooltip(t("songs.tree.open_folder_tip"))
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    let rel = rel.clone();
-                    page.update(cx, |this, cx| this.open_genre_folder(&rel, cx)).ok();
-                }),
+                .on_click(cx.listener(move |this, _, _, cx| this.open_genre_folder(&rel, cx))),
             );
         }
 
@@ -531,22 +548,17 @@ impl RowCtx {
             .gap_2()
             .px(px(10.))
             .py(px(7.))
-            .when(!info.exists_locally, |this| this.opacity(0.72))
+            // full strength for the focus outline
+            .when(!info.exists_locally && !self.row_focus[ix].is_focused(window), |this| {
+                this.opacity(0.72)
+            })
             .hover(move |s| s.bg(primary.opacity(0.08)).opacity(1.))
             .child(open_button)
             .child(actions);
-        let track = div()
-            .h(px(5.))
-            .mx(px(10.))
-            .mb(px(6.))
-            .rounded_full()
-            .overflow_hidden()
-            .bg(surface.opacity(0.3))
-            .child(div().h_full().w(relative((percent / 100.) as f32)).bg(fill));
+        let track = mini_bar(percent, 5., fill, cx).mx(px(10.)).mb(px(6.));
 
-        div()
+        indented(depth)
             .id(("collection-row", ix))
-            .pl(px(INDENT * depth as f32))
             .py(px(3.))
             .child(
                 v_flex()
@@ -565,7 +577,7 @@ impl RowCtx {
             .into_any_element()
     }
 
-    fn song(&self, entry: &LibraryEntry, depth: usize, ix: usize, cx: &App) -> AnyElement {
+    fn song(&self, entry: &LibraryEntry, depth: usize, ix: usize, cx: &Context<Self>) -> AnyElement {
         let hub = cx.hub_theme();
         let primary = hub.shade(Palette::Primary, 500);
         let surface = hub.shade(Palette::Surface, 500);
@@ -580,13 +592,12 @@ impl RowCtx {
             div()
                 .id(("song-progress", ix))
                 .w_full()
-                .child(mini_bar(percent, 7., cx))
-                .tooltip(tooltip_text(format!("{}%", percent.round()).into()))
+                .child(mini_bar(percent, 7., primary, cx))
+                .tooltip(tip(format!("{}%", percent.round())))
                 .into_any_element()
         } else if let (Some(catalog), EntryStatus::Available | EntryStatus::Outdated) = (&entry.catalog, entry.status) {
             let outdated = entry.status == EntryStatus::Outdated;
             let catalog = catalog.clone();
-            let page = self.page.clone();
             hub_button(
                 SharedString::from(format!("song-get-{}", entry.key)),
                 ButtonKind::Green,
@@ -600,14 +611,14 @@ impl RowCtx {
             .label(if outdated {
                 t("songs.button.update")
             } else {
-                format_size(entry.download_mb, self.locale).into()
+                format_size(entry.download_mb, hub_i18n::locale()).into()
             })
-            .disabled(self.disabled)
-            .on_click(move |_, _, cx| {
+            .disabled(self.rows_disabled())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // not the row's click too
                 cx.stop_propagation();
-                let catalog = catalog.clone();
-                page.update(cx, |this, cx| this.download_song(catalog, cx)).ok();
-            })
+                this.download_song(catalog.clone(), cx)
+            }))
             .into_any_element()
         } else if entry.status == EntryStatus::Custom {
             div()
@@ -628,18 +639,15 @@ impl RowCtx {
                 .into_any_element()
         };
 
-        let key = entry.key.clone();
-        let page = self.page.clone();
-        h_flex()
+        let row = h_flex()
             .id(SharedString::from(format!("song-row-{}", entry.key)))
-            .ml(px(INDENT * depth as f32))
+            .w_full()
             .items_center()
             .gap(px(10.))
             .px_2()
             .py(px(5.))
             .rounded(px(6.))
             .border_1()
-            .cursor_pointer()
             .text_size(px(13.6))
             .map(|this| {
                 if selected {
@@ -652,26 +660,29 @@ impl RowCtx {
             })
             .when(available && !selected, |this| this.opacity(0.62))
             .hover(move |s| s.bg(primary.opacity(0.12)).opacity(1.))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(mark_color(entry.installed, entry.status, cx)),
-            )
+            .focus(|s| s.opacity(1.))
+            .child(dot(mark_color(entry.installed, entry.status, cx)))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().child(entry.label.clone()))
+                    .child(div().line_height(px(17.)).truncate().child(entry.label.clone()))
                     .when_some(entry.subtitle.clone(), |this, sub| {
-                        this.child(div().text_size(px(11.5)).opacity(0.65).truncate().child(sub))
+                        this.child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(14.))
+                                .opacity(0.65)
+                                .truncate()
+                                .child(sub),
+                        )
                     }),
             )
             .child(
                 h_flex()
                     .flex_none()
-                    .gap(px(2.))
+                    .w(px(CELLS_W))
+                    .gap(px(CELL_GAP))
                     .items_center()
                     .children(level_cells(entry, ix, cx)),
             )
@@ -682,77 +693,79 @@ impl RowCtx {
                     .justify_end()
                     .items_center()
                     .child(state),
+            );
+        let key = entry.key.clone();
+        let select = cx.listener(move |this, _, window, cx| this.select_entry(&key, window, cx));
+        indented(depth)
+            .child(
+                pressable(row, select, cx)
+                    .track_focus(&self.row_focus[ix])
+                    .test_support(),
             )
-            .on_click(move |_, window, cx| {
-                let key = key.clone();
-                page.update(cx, |this, cx| this.select_entry(&key, window, cx)).ok();
-            })
-            .test_support()
             .into_any_element()
     }
 
-    fn add_folder(&self, cx: &App) -> AnyElement {
+    fn add_folder(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
         let hub = cx.hub_theme();
         let primary = hub.shade(Palette::Primary, 500);
-        let surface = hub.shade(Palette::Surface, 500);
-        let page = self.page.clone();
+        let button = h_flex()
+            .id("songs-add-folder")
+            .w_full()
+            .justify_center()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .rounded(px(8.))
+            .border_2()
+            .border_dashed()
+            .border_color(hub.shade(Palette::Surface, 500).opacity(0.4))
+            .text_size(px(13.1))
+            .font_weight(FontWeight::BOLD)
+            .opacity(0.8)
+            .hover(move |s| s.opacity(1.).border_color(primary).bg(primary.opacity(0.1)))
+            .focus(|s| s.opacity(1.))
+            .child(Icon::new(IconName::Plus).size(px(14.)))
+            .child(t("songs.folder.new_folder"));
+        let add = cx.listener(|this, _, window, cx| this.new_folder(String::new(), window, cx));
         div()
             .py(px(3.))
             .child(
-                h_flex()
-                    .id("songs-add-folder")
-                    .w_full()
-                    .justify_center()
-                    .items_center()
-                    .gap_2()
-                    .p_2()
-                    .rounded(px(8.))
-                    .border_2()
-                    .border_dashed()
-                    .border_color(surface.opacity(0.4))
-                    .text_size(px(13.1))
-                    .font_weight(gpui_kit::FontWeight::BOLD)
-                    .opacity(0.8)
-                    .cursor_pointer()
-                    .hover(move |s| s.opacity(1.).border_color(primary).bg(primary.opacity(0.1)))
-                    .child(Icon::new(IconName::Plus).size(px(14.)))
-                    .child(t("songs.folder.new_folder"))
-                    .on_click(move |_, window, cx| {
-                        page.update(cx, |this, cx| this.new_folder(String::new(), window, cx))
-                            .ok();
-                    })
+                pressable(button, add, cx)
+                    .track_focus(&self.row_focus[ix])
                     .test_support(),
             )
             .into_any_element()
     }
 }
 
-/// Course labels above a list of songs (old `SongRowHeader`).
-fn header_row(depth: usize, ix: usize, _cx: &App) -> AnyElement {
-    let cells = MAIN_COURSES.iter().enumerate().map(|(i, course)| {
+/// Course labels above a list of songs.
+fn header_row(depth: usize, ix: usize) -> AnyElement {
+    let cells = Course::MAIN.iter().enumerate().map(|(i, course)| {
         div()
             .id(SharedString::from(format!("song-head-{ix}-{i}")))
             .flex_none()
             .w(px(CELL_W))
             .text_center()
             .child(course_short(*course))
-            .tooltip(tooltip_text(t(course_key(*course))))
+            .tooltip(tip(t(course_key(*course))))
     });
-    h_flex()
-        .ml(px(INDENT * depth as f32))
-        .items_center()
-        .gap(px(10.))
-        .px_2()
-        .pt_1()
-        .border_1()
-        .border_color(gpui_kit::transparent_black())
-        .text_size(px(9.9))
-        .font_weight(gpui_kit::FontWeight::BOLD)
-        .opacity(0.6)
-        .child(div().flex_none().w(px(8.)))
-        .child(div().flex_1())
-        .child(h_flex().flex_none().gap(px(2.)).children(cells))
-        .child(div().flex_none().w(px(STATE_W)))
+    indented(depth)
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(10.))
+                .px_2()
+                .pt_1()
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .text_size(px(9.9))
+                .font_weight(FontWeight::BOLD)
+                .opacity(0.6)
+                .child(dot(gpui_kit::transparent_black()))
+                .child(div().flex_1())
+                .child(h_flex().flex_none().gap(px(CELL_GAP)).children(cells))
+                .child(div().flex_none().w(px(STATE_W))),
+        )
         .into_any_element()
 }
 

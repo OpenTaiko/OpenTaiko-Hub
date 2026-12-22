@@ -1,16 +1,17 @@
-//! Coloured action buttons (`button-main` with `button-blue` ...).
+//! Coloured action buttons.
 
 use gpui_kit::{
     App, ElementId, FontWeight, Styled as _,
+    assets::IconName,
     component::{
-        Sizable as _,
+        Disableable as _, Sizable as _,
         button::{Button, ButtonRounded, ButtonVariants as _},
     },
     px,
 };
 
 pub use crate::theme::ButtonKind;
-use crate::theme::HubThemeExt as _;
+use crate::{i18n::t, theme::HubThemeExt as _};
 
 /// A button in the theme's colours for `kind`; add `.label`, `.icon`, `.on_click`.
 // colours: the info, success, secondary and danger tokens set by the theme
@@ -23,6 +24,26 @@ pub fn hub_button(id: impl Into<ElementId>, kind: ButtonKind, cx: &App) -> Butto
         ButtonKind::Gray => button.secondary(),
         ButtonKind::Red => button.danger(),
     };
-    let button = button.small().rounded(ButtonRounded::Size(px(8.))).text_sm().px_3();
-    button.font_weight(if bold { FontWeight::BOLD } else { FontWeight::MEDIUM })
+    button
+        .small()
+        .h(px(28.))
+        // icon-only buttons too
+        .min_w(px(40.))
+        .rounded(ButtonRounded::Size(px(8.)))
+        .text_sm()
+        .px_3()
+        .font_weight(if bold { FontWeight::BOLD } else { FontWeight::MEDIUM })
+}
+
+/// [`hub_button`] with an icon and a translated label.
+pub fn icon_button(id: impl Into<ElementId>, kind: ButtonKind, icon: IconName, label_key: &str, cx: &App) -> Button {
+    hub_button(id, kind, cx).icon(icon).label(t(label_key))
+}
+
+/// Cancel button that says so until the work stops.
+pub fn cancel_button(id: impl Into<ElementId>, cancelling: bool, cx: &App) -> Button {
+    let label = if cancelling { "jobs.cancelling" } else { "common.cancel" };
+    icon_button(id, ButtonKind::Gray, IconName::Close, label, cx)
+        .loading(cancelling)
+        .disabled(cancelling)
 }

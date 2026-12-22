@@ -3,10 +3,10 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window,
+    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window,
     assets::IconName,
-    component::{Disableable as _, Icon, WindowExt as _, h_flex, radio::Radio, skeleton::Skeleton, v_flex},
+    component::{Disableable as _, WindowExt as _, dialog::DialogId, h_flex, radio::Radio, skeleton::Skeleton, v_flex},
     div,
     prelude::FluentBuilder as _,
     px,
@@ -16,28 +16,19 @@ use hub_core::{BuildOption, services::install};
 use crate::{
     components::{
         badge::{BadgeTone, badge},
-        button::{ButtonKind, hub_button},
+        button::{ButtonKind, hub_button, icon_button},
+        fetch_error, hub_dialog,
     },
-    i18n::{LocaleFonts as _, t},
+    i18n::t,
     runtime,
     state::backend,
     theme::{HubThemeExt as _, Palette, rgb},
 };
 
-/// `text-red-500` of the old stylesheet.
-const RED_500: u32 = 0xFB2C36;
-
 /// What a pick does; the dialog stays open until the returned task ends.
 pub type OnPick = Rc<dyn Fn(BuildOption, &mut Window, &mut App) -> Task<()>>;
 
 type OnClosed = Rc<RefCell<Option<Box<dyn FnOnce(&mut Window, &mut App)>>>>;
-
-/// The radio choice: the stable release or an index into the experimental options.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Choice {
-    Stable,
-    Experimental(usize),
-}
 
 /// Body of the build picker dialog.
 pub struct BuildPicker {
@@ -47,11 +38,12 @@ pub struct BuildPicker {
     fetch_failed: bool,
     /// experimental options only
     options: Vec<BuildOption>,
-    selected: Choice,
+    selected: BuildOption,
     /// the pick is being acted on; the dialog cannot close meanwhile
     picking: bool,
     on_pick: OnPick,
     on_closed: OnClosed,
+    dialog_id: Option<DialogId>,
     load_task: Option<Task<()>>,
     pick_task: Option<Task<()>>,
 }
@@ -70,10 +62,11 @@ pub fn open_build_picker(
             latest_tag: None,
             fetch_failed: false,
             options: Vec::new(),
-            selected: Choice::Stable,
+            selected: BuildOption::Stable,
             picking: false,
             on_pick: Rc::new(on_pick),
             on_closed: on_closed.clone(),
+            dialog_id: None,
             load_task: None,
             pick_task: None,
         };
@@ -84,19 +77,17 @@ pub fn open_build_picker(
         picker
     });
     let body = picker.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let id = window.open_dialog(cx, move |dialog, _, cx| {
         let busy = body.read(cx).picking;
         let closed = on_closed.clone();
-        dialog
-            .locale_fonts()
-            .title(t("instances.picker.title"))
-            .w(px(480.))
+        hub_dialog(dialog, t("instances.picker.title"), 480., cx)
             .close_button(!busy)
             .keyboard(!busy)
             .overlay_closable(!busy)
             .on_close(move |_, window, cx| fire(&closed, window, cx))
             .child(body.clone())
     });
+    picker.update(cx, |picker, _| picker.dialog_id = Some(id));
     picker
 }
 
@@ -108,33 +99,13 @@ fn fire(on_closed: &OnClosed, window: &mut Window, cx: &mut App) {
 }
 
 impl BuildPicker {
-    pub fn is_loading(&self) -> bool {
-        self.loading
-    }
-
-    pub fn is_picking(&self) -> bool {
-        self.picking
-    }
-
-    pub fn selected(&self) -> Choice {
-        self.selected
-    }
-
-    /// The build the current choice stands for.
-    pub fn chosen(&self) -> Option<BuildOption> {
-        match self.selected {
-            Choice::Stable => Some(BuildOption::Stable),
-            Choice::Experimental(index) => self.options.get(index).cloned(),
-        }
-    }
-
-    /// Reads the latest release and the experimental options (`LoadOptions`).
-    pub fn load(&mut self, cx: &mut Context<Self>) {
+    /// Reads the latest release and the experimental options.
+    fn load(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         self.latest_tag = None;
         self.fetch_failed = false;
         self.options.clear();
-        self.selected = Choice::Stable;
+        self.selected = BuildOption::Stable;
         cx.notify();
         let cache = backend(cx).paths.cache_dir.clone();
         self.load_task = Some(runtime::spawn_on(
@@ -163,33 +134,26 @@ impl BuildPicker {
     pub fn loaded(&mut self, latest_tag: Option<String>, options: Vec<BuildOption>) {
         self.fetch_failed = latest_tag.is_none();
         self.latest_tag = latest_tag;
-        self.options = options
-            .into_iter()
-            .filter(|option| !matches!(option, BuildOption::Stable))
-            .collect();
-        self.selected = Choice::Stable;
+        self.options = options;
+        self.selected = BuildOption::Stable;
         self.loading = false;
     }
 
-    pub fn select(&mut self, choice: Choice, cx: &mut Context<Self>) {
-        if self.picking {
-            return;
+    fn select(&mut self, build: BuildOption, cx: &mut Context<Self>) {
+        if !self.picking {
+            self.selected = build;
+            cx.notify();
         }
-        self.selected = choice;
-        cx.notify();
     }
 
-    /// Acts on the choice, then closes (`Confirm`).
-    pub fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Acts on the choice, then closes.
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picking || self.loading || self.fetch_failed {
             return;
         }
-        let Some(build) = self.chosen() else {
-            return;
-        };
         self.picking = true;
         cx.notify();
-        let work = (self.on_pick)(build, window, cx);
+        let work = (self.on_pick)(self.selected.clone(), window, cx);
         self.pick_task = Some(cx.spawn_in(window, async move |this, cx| {
             work.await;
             this.update_in(cx, |this, window, cx| {
@@ -201,14 +165,17 @@ impl BuildPicker {
     }
 
     /// Closes the dialog unless a pick is being acted on.
-    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.picking {
             self.close(window, cx);
         }
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.close_dialog(cx);
+        // another dialog may sit on top
+        if let Some(id) = self.dialog_id {
+            window.close_dialog_by_id(id, cx);
+        }
         fire(&self.on_closed, window, cx);
         cx.notify();
     }
@@ -216,104 +183,83 @@ impl BuildPicker {
     fn option_row(
         &self,
         id: SharedString,
-        choice: Choice,
-        head: impl IntoElement,
-        description: SharedString,
+        build: BuildOption,
+        name: String,
+        description: &str,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let hub = cx.hub_theme();
         let primary = hub.shade(Palette::Primary, 500);
-        let selected = self.selected == choice;
-        h_flex()
-            .id(id.clone())
-            .w_full()
-            .items_center()
-            .gap(px(11.))
-            .px(px(13.))
-            .py(px(10.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(if selected { primary } else { rgb(0x808080).opacity(0.3) })
-            .when(selected, |row| row.bg(primary.opacity(0.1)))
+        let selected = build == self.selected;
+        let tag = match build {
+            BuildOption::Stable => badge(t("instances.channel.stable"), BadgeTone::Primary, cx),
+            _ => badge(t("instances.channel.experimental"), BadgeTone::Warning, cx),
+        };
+        let on_radio = build.clone();
+        option_frame(id.clone())
+            .when(selected, |row| row.border_color(primary).bg(primary.opacity(0.1)))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.select(choice, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.select(build.clone(), cx)))
             .child(
                 Radio::new(SharedString::from(format!("{id}-radio")))
                     .checked(selected)
-                    .on_click(cx.listener(move |this, _, _, cx| this.select(choice, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(on_radio.clone(), cx))),
             )
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .gap(px(3.))
-                    .child(h_flex().items_center().gap(px(10.)).child(head))
-                    .child(div().text_xs().text_color(hub.text_muted()).child(description)),
+                    .child(h_flex().items_center().gap(px(10.)).child(tag).child(name))
+                    .child(div().text_xs().text_color(hub.text_muted()).child(t(description))),
             )
             .test_support()
     }
 
-    fn options_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut rows = v_flex().w_full().gap_4();
-        let stable_head = h_flex()
-            .items_center()
-            .gap(px(10.))
-            .child(badge(t("instances.channel.stable"), BadgeTone::Primary, cx))
-            .child(self.latest_tag.clone().unwrap_or_else(|| "—".into()));
-        rows = rows.child(self.option_row(
+    fn options_view(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let latest = self.latest_tag.clone().unwrap_or_else(|| "—".into());
+        let rows = v_flex().w_full().gap_4().child(self.option_row(
             "build-picker-stable".into(),
-            Choice::Stable,
-            stable_head,
-            t("instances.picker.stable_desc"),
+            BuildOption::Stable,
+            latest,
+            "instances.picker.stable_desc",
             cx,
         ));
         if self.options.is_empty() {
-            let hub = cx.hub_theme();
             return rows.child(
-                h_flex()
-                    .id("build-picker-none")
-                    .w_full()
-                    .items_center()
-                    .gap(px(11.))
-                    .px(px(13.))
-                    .py(px(10.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(0x808080).opacity(0.3))
+                option_frame("build-picker-none".into())
                     .opacity(0.5)
                     .cursor_not_allowed()
                     .child(Radio::new("build-picker-none-radio").disabled(true))
                     .child(badge(t("instances.channel.experimental"), BadgeTone::Tonal, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(hub.text())
-                            .child(t("home.experimental.unavailable")),
-                    )
+                    .child(div().flex_1().child(t("home.experimental.unavailable")))
                     .test_support(),
             );
         }
-        for (index, option) in self.options.iter().enumerate() {
+        rows.children(self.options.iter().enumerate().filter_map(|(index, option)| {
             let (label, description) = match option {
-                BuildOption::Indev { label, .. } => (label.clone(), t("instances.picker.indev_desc")),
-                BuildOption::Prerelease { label, .. } => (label.clone(), t("instances.picker.prerelease_desc")),
-                BuildOption::Stable => continue,
+                BuildOption::Indev { label, .. } => (label, "instances.picker.indev_desc"),
+                BuildOption::Prerelease { label, .. } => (label, "instances.picker.prerelease_desc"),
+                BuildOption::Stable => return None,
             };
-            let head = h_flex()
-                .items_center()
-                .gap(px(10.))
-                .child(badge(t("instances.channel.experimental"), BadgeTone::Warning, cx))
-                .child(label);
-            rows = rows.child(self.option_row(
-                format!("build-picker-option-{index}").into(),
-                Choice::Experimental(index),
-                head,
-                description,
-                cx,
-            ));
-        }
-        rows
+            let id = format!("build-picker-option-{index}").into();
+            Some(self.option_row(id, option.clone(), label.clone(), description, cx))
+        }))
     }
+}
+
+/// Box of a radio row.
+fn option_frame(id: SharedString) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w_full()
+        .items_center()
+        .gap(px(11.))
+        .px(px(13.))
+        .py(px(10.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(0x808080).opacity(0.3))
 }
 
 impl Render for BuildPicker {
@@ -321,25 +267,7 @@ impl Render for BuildPicker {
         let body = if self.loading {
             Skeleton::new().w_full().h_16().into_any_element()
         } else if self.fetch_failed {
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .items_center()
-                .gap_3()
-                .child(Icon::new(IconName::TriangleAlert).text_color(rgb(RED_500)))
-                .child(
-                    div()
-                        .flex_1()
-                        .font_weight(gpui_kit::FontWeight::BOLD)
-                        .child(t("common.fetch_error")),
-                )
-                .child(
-                    hub_button("build-picker-retry", ButtonKind::Blue, cx)
-                        .icon(IconName::RotateCw)
-                        .label(t("common.retry"))
-                        .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
-                )
-                .into_any_element()
+            fetch_error("build-picker-retry", cx.listener(|this, _, _, cx| this.load(cx)), cx).into_any_element()
         } else {
             self.options_view(cx).into_any_element()
         };
@@ -361,11 +289,15 @@ impl Render for BuildPicker {
                             .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
                     )
                     .child(
-                        hub_button("build-picker-install", ButtonKind::Green, cx)
-                            .icon(IconName::Download)
-                            .label(t("instances.picker.install"))
-                            .disabled(self.loading || self.fetch_failed || busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
+                        icon_button(
+                            "build-picker-install",
+                            ButtonKind::Green,
+                            IconName::Download,
+                            "instances.picker.install",
+                            cx,
+                        )
+                        .disabled(self.loading || self.fetch_failed || busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                     ),
             )
             .test_support()
@@ -375,6 +307,7 @@ impl Render for BuildPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::frame;
     use gpui_kit as gpui;
     use gpui_kit::{TestAppContext, test::TestWindowExt as _};
     use std::cell::Cell;
@@ -421,19 +354,15 @@ mod tests {
             );
             cx.notify();
         });
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             assert!(window.find("build-picker-stable").visible());
             window.click("build-picker-option-0", cx);
-        })
-        .unwrap();
+        });
         cx.run_until_parked();
-        assert_eq!(picker.read_with(cx, |p, _| p.selected()), Choice::Experimental(0));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        assert!(picker.read_with(cx, |p, _| p.selected == p.options[0]));
+        frame(cx, handle, |window, cx| {
             window.click("build-picker-install", cx);
-        })
-        .unwrap();
+        });
         cx.run_until_parked();
         assert_eq!(
             *picked.borrow(),
@@ -443,7 +372,7 @@ mod tests {
             }]
         );
         assert_eq!(closed.get(), 1);
-        assert!(!picker.read_with(cx, |p, _| p.is_picking()));
+        assert!(!picker.read_with(cx, |p, _| p.picking));
     }
 
     #[gpui::test]
@@ -453,19 +382,15 @@ mod tests {
             p.loaded(None, vec![]);
             cx.notify();
         });
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             assert!(window.find("build-picker-retry").visible());
             window.click("build-picker-install", cx);
-        })
-        .unwrap();
+        });
         cx.run_until_parked();
         assert!(picked.borrow().is_empty());
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             window.click("build-picker-cancel", cx);
-        })
-        .unwrap();
+        });
         cx.run_until_parked();
         assert_eq!(closed.get(), 1);
     }

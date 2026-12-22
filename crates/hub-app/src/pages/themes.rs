@@ -1,14 +1,12 @@
 //! Settings tab: theme, mode and language.
 
 use gpui_kit::{
-    App, AppContext as _, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    App, AppContext as _, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     assets::IconName,
     component::{
         Icon, IndexPath, h_flex,
-        searchable_list::SearchableListItem,
         select::{Select, SelectEvent, SelectState},
-        tooltip::Tooltip,
         v_flex,
     },
     div,
@@ -21,38 +19,18 @@ use hub_core::{HubSettings, Settings};
 use hub_model::themes::ThemeDef;
 
 use crate::{
-    components::{ButtonKind, card, divider, h1, h2},
+    components::{ButtonKind, Choice, badge_in, card, divider, external_link, h1, h2, pressable, tip},
     i18n::{self, t, t_args},
-    pages::links::external_link,
     state::backend,
     theme::{self, HubThemeExt as _, Palette},
 };
 
-/// Themes made for the Hub; the rest are the Skeleton presets.
+/// Themes made for the Hub; the rest are presets.
 const HUB_THEMES: [&str; 6] = ["gleamingsky", "dashy", "deceiver", "onyx", "pearl", "optkkun"];
 
 const CREDITS_URL: &str = "https://github.com/OpenTaiko/OpenTaiko-Hub/blob/main/README.md";
 const ROW_HEIGHT: f32 = 24.;
 const VISIBLE_ROWS: f32 = 11.;
-
-/// A language of the picker.
-#[derive(Clone)]
-struct Language {
-    code: &'static str,
-    title: SharedString,
-}
-
-impl SearchableListItem for Language {
-    type Value = &'static str;
-
-    fn title(&self) -> SharedString {
-        self.title.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.code
-    }
-}
 
 /// `lang.*` label of a locale, else its native name.
 fn language_title(code: &str, native: &str) -> SharedString {
@@ -64,29 +42,31 @@ fn language_title(code: &str, native: &str) -> SharedString {
     }
 }
 
-/// Settings tab.
 pub struct ThemesPage {
-    language: gpui_kit::Entity<SelectState<Vec<Language>>>,
+    language: gpui_kit::Entity<SelectState<Vec<Choice<&'static str>>>>,
     _subscription: Subscription,
 }
 
 impl ThemesPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let items: Vec<Language> = hub_i18n::locales()
+        let items: Vec<Choice<&'static str>> = hub_i18n::locales()
             .iter()
-            .map(|info| Language {
-                code: info.code,
+            .map(|info| Choice {
+                value: info.code,
                 title: language_title(info.code, info.native_name),
             })
             .collect();
         let current = hub_i18n::locale();
-        let selected = items.iter().position(|item| item.code == current).map(IndexPath::new);
+        let selected = items.iter().position(|item| item.value == current).map(IndexPath::new);
         let language = cx.new(|cx| SelectState::new(items, selected, window, cx));
-        let subscription = cx.subscribe(&language, |this, _, event: &SelectEvent<Vec<Language>>, cx| {
-            if let SelectEvent::Confirm(Some(code)) = event {
-                this.choose_language(code, cx);
-            }
-        });
+        let subscription = cx.subscribe(
+            &language,
+            |this, _, event: &SelectEvent<Vec<Choice<&'static str>>>, cx| {
+                if let SelectEvent::Confirm(Some(code)) = event {
+                    this.choose_language(code, cx);
+                }
+            },
+        );
         Self {
             language,
             _subscription: subscription,
@@ -102,42 +82,34 @@ impl ThemesPage {
         let def = theme::theme_def(id);
         let id = def.id.to_string();
         theme::apply(def, dark, cx);
-        save(
-            HubSettings {
-                theme: Some(id),
-                ..Default::default()
-            },
-            cx,
-        );
+        let change = HubSettings {
+            theme: Some(id),
+            ..Default::default()
+        };
+        save(change, cx);
         cx.notify();
     }
 
-    /// Applies and saves dark or light mode.
     pub fn choose_mode(&mut self, dark: bool, cx: &mut Context<Self>) {
         let def: ThemeDef = cx.hub_theme().def().clone();
         theme::apply(def, dark, cx);
-        save(
-            HubSettings {
-                mode: Some(if dark { "dark" } else { "light" }.into()),
-                ..Default::default()
-            },
-            cx,
-        );
+        let change = HubSettings {
+            mode: Some(if dark { "dark" } else { "light" }.into()),
+            ..Default::default()
+        };
+        save(change, cx);
         cx.notify();
     }
 
-    /// Applies and saves a language.
     pub fn choose_language(&mut self, code: &str, cx: &mut Context<Self>) {
         if !i18n::set_locale(code, cx) {
             return;
         }
-        save(
-            HubSettings {
-                locale: Some(code.to_string()),
-                ..Default::default()
-            },
-            cx,
-        );
+        let change = HubSettings {
+            locale: Some(code.to_string()),
+            ..Default::default()
+        };
+        save(change, cx);
         cx.notify();
     }
 
@@ -145,7 +117,7 @@ impl ThemesPage {
         let hub = cx.hub_theme();
         let (active_bg, active_text, hover) = (hub.active_bg(), hub.active_text(), hub.hover_tint());
         let id = def.id;
-        div()
+        let row = div()
             .id(SharedString::from(format!("theme-{id}")))
             .flex()
             .items_center()
@@ -155,7 +127,6 @@ impl ThemesPage {
             .h(px(ROW_HEIGHT))
             .px_2()
             .rounded(px(4.))
-            .cursor_pointer()
             .map(|row| {
                 if selected {
                     row.bg(active_bg).text_color(active_text)
@@ -163,17 +134,13 @@ impl ThemesPage {
                     row.hover(move |style| style.bg(hover))
                 }
             })
-            .child(SharedString::from(def.name))
-            .on_click(cx.listener(move |this, _, _, cx| this.choose_theme(id, cx)))
-            .test_support()
+            .child(SharedString::from(def.name));
+        pressable(row, cx.listener(move |this, _, _, cx| this.choose_theme(id, cx)), cx).test_support()
     }
 
     fn group_label(text: SharedString) -> Div {
         div()
             .flex_none()
-            .h(px(ROW_HEIGHT))
-            .flex()
-            .items_center()
             .px_2()
             .font_weight(FontWeight::BOLD)
             .italic()
@@ -212,12 +179,11 @@ impl ThemesPage {
 
     fn preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = cx.hub_theme();
-        let radius = hub.radius_base();
         let accent =
-            |palette: Palette, key: &str| badge(t(key), hub.shade(palette, 500), hub.contrast_on(palette, 500), radius);
+            |palette: Palette, key: &str| badge_in(t(key), (hub.shade(palette, 500), hub.contrast_on(palette, 500)));
         let button = |kind: ButtonKind, key: &str| {
             let style = hub.button(kind);
-            badge(t(key), style.bg, style.text, radius)
+            badge_in(t(key), (style.bg, style.text))
         };
         let accents = [
             accent(Palette::Primary, "themes.preview.accent_primary"),
@@ -262,8 +228,7 @@ impl ThemesPage {
         let dark = hub.is_dark();
         let (track, thumb, radius) = (hub.input_bg(), hub.pair(Palette::Surface, 50, 950), hub.radius_base());
         let item = |id: &'static str, is_dark: bool, icon: IconName, key: &str| {
-            let label = t(key);
-            div()
+            let item = div()
                 .id(id)
                 .flex()
                 .items_center()
@@ -271,12 +236,15 @@ impl ThemesPage {
                 .w(px(40.))
                 .h(px(32.))
                 .rounded(radius)
-                .cursor_pointer()
                 .when(dark == is_dark, |this| this.bg(thumb))
                 .child(Icon::new(icon).size(px(16.)))
-                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_mode(is_dark, cx)))
-                .test_support()
+                .tooltip(tip(t(key)));
+            pressable(
+                item,
+                cx.listener(move |this, _, _, cx| this.choose_mode(is_dark, cx)),
+                cx,
+            )
+            .test_support()
         };
         h_flex()
             .id("mode-control")
@@ -288,18 +256,6 @@ impl ThemesPage {
             .child(item("mode-dark", true, IconName::Moon, "themes.mode.dark"))
             .child(item("mode-light", false, IconName::Sun, "themes.mode.light"))
     }
-}
-
-fn badge(text: SharedString, bg: Hsla, fg: Hsla, radius: gpui_kit::Pixels) -> Div {
-    div()
-        .p_2()
-        .rounded(radius)
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(12.))
-        .line_height(px(16.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(text)
 }
 
 fn preview_row<const N: usize>(label: SharedString, badges: [Div; N], cx: &App) -> impl IntoElement {
@@ -379,9 +335,13 @@ impl Render for ThemesPage {
                     .child(divider(cx))
                     .child(h2(t("lang.label"), cx))
                     .child(
-                        div()
-                            .w(px(200.))
-                            .child(Select::new(&self.language).id("language-select").w(px(200.))),
+                        div().w(px(200.)).child(
+                            Select::new(&self.language)
+                                .id("language-select")
+                                .w(px(200.))
+                                .h(px(41.))
+                                .text_size(px(16.)),
+                        ),
                     ),
             )
             .test_support()
@@ -392,7 +352,7 @@ impl Render for ThemesPage {
 mod tests {
     use super::*;
     use crate::state::Backend;
-    use crate::test_support::wait_until;
+    use crate::test_support::{frame, wait_until};
     use gpui_kit as gpui;
     use gpui_kit::{TestAppContext, test::TestWindowExt as _};
 
@@ -411,7 +371,7 @@ mod tests {
     ) {
         let paths = hub_core::HubPaths::under(dir);
         let (handle, page) = crate::test_support::open_window(cx, |window, cx| {
-            Backend::new(paths, None, Default::default()).install(cx);
+            Backend::new(paths, None).install(cx);
             cx.new(|cx| ThemesPage::new(window, cx))
         });
         (handle, page)
@@ -425,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn language_labels_match_the_old_picker() {
+    fn languages_have_labels() {
         assert_eq!(language_title("zh-Hans", "x"), "中文 (简体)");
         assert_eq!(language_title("en", "x"), "English");
         assert_eq!(language_title("xx", "Native"), "Native");
@@ -435,8 +395,7 @@ mod tests {
     fn picking_a_theme_and_a_mode_applies_and_saves_them(cx: &mut TestAppContext) {
         let dir = temp_dir("pick");
         let (handle, _) = open(cx, &dir);
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             assert!(window.find("page-themes").visible());
             assert!(window.find("theme-list").visible());
             // quick changes: the last one wins
@@ -444,8 +403,7 @@ mod tests {
                 window.click(id, cx);
             }
             window.render_frame(cx);
-        })
-        .unwrap();
+        });
         cx.update(|cx| {
             assert_eq!(cx.hub_theme().id(), "onyx");
             assert!(!cx.hub_theme().is_dark());
@@ -464,11 +422,9 @@ mod tests {
     fn picking_the_theme_in_use_saves_nothing(cx: &mut TestAppContext) {
         let dir = temp_dir("same");
         let (handle, _) = open(cx, &dir);
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             window.click("theme-legacy", cx);
-        })
-        .unwrap();
+        });
         cx.run_until_parked();
         let settings = cx.update(|cx| backend(cx).settings.clone());
         assert_eq!(settings.get().theme, None);

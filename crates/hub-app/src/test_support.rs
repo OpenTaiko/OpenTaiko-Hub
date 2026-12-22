@@ -2,20 +2,21 @@
 
 use std::{
     cell::RefCell,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use gpui_kit::{
     App, AppContext as _, Entity, Global, Render, TestAppContext, Window, WindowHandle, component::Root, px, size,
+    test::TestWindowExt as _,
 };
-use hub_core::{HubPaths, RelocationNotice};
+use hub_core::{HubPaths, Instance};
 
-use crate::{instances::InstanceStore, state::Backend};
+use crate::{components::toast::set_main_window, instances::InstanceStore, state::Backend};
 
 /// Temporary folder of the test backend; removed with the app.
 struct TestDir {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Global for TestDir {}
@@ -34,7 +35,7 @@ thread_local! {
 }
 
 /// Keeps the locale fixed for this test; called by every window test setup.
-fn hold_locale() {
+pub fn hold_locale() {
     HOLD.with(|hold| {
         let mut hold = hold.borrow_mut();
         if hold.is_none() {
@@ -60,8 +61,8 @@ pub fn install_test_backend(cx: &mut App) -> PathBuf {
     hold_locale();
     let dir = tempfile::tempdir().expect("temporary folder");
     let base = dir.path().to_path_buf();
-    Backend::new(HubPaths::under(&base), None, RelocationNotice::default()).install(cx);
-    cx.set_global(TestDir { _dir: dir });
+    Backend::new(HubPaths::under(&base), None).install(cx);
+    cx.set_global(TestDir { dir });
     base
 }
 
@@ -77,14 +78,13 @@ pub fn init_app(cx: &mut TestAppContext) {
         crate::app::init(cx);
         cx.set_reduce_motion(true);
     });
-    if let Some(store) = cx.update(|cx| InstanceStore::try_global(cx)) {
-        store.update(cx, |store, cx| {
-            if !store.ready() {
-                store.load_blocking();
-                cx.notify();
-            }
-        });
-    }
+    let store = cx.update(|cx| InstanceStore::global(cx));
+    store.update(cx, |store, cx| {
+        if !store.ready() {
+            store.load_blocking();
+            cx.notify();
+        }
+    });
 }
 
 /// Runs [`init_app`] and opens a 1200x700 window around the view `build` makes.
@@ -99,7 +99,28 @@ pub fn open_window<V: Render>(
         content = Some(view.clone());
         Root::new(view, window, cx)
     });
+    cx.update(|cx| set_main_window(handle.into(), cx));
     (handle, content.expect("the window ran its builder"))
+}
+
+/// Draws a frame, then runs `act` on it.
+pub fn frame<R>(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    act: impl FnOnce(&mut Window, &mut App) -> R,
+) -> R {
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        act(window, cx)
+    })
+    .unwrap()
+}
+
+/// Waits for a toast in the window.
+pub fn wait_for_toast(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
+    wait_until(cx, |cx| {
+        frame(cx, handle, |window, _| window.try_find("notification").is_some())
+    });
 }
 
 /// Lets real time pass until `ready`, for work on other threads.
@@ -129,7 +150,27 @@ pub fn await_in<T: 'static>(cx: &mut TestAppContext, future: impl std::future::F
     slot.borrow_mut().take().expect("the future finished")
 }
 
-/// An empty view for component tests.
+/// The temporary folder of the test backend.
+pub fn base_dir(cx: &mut TestAppContext) -> PathBuf {
+    cx.update(|cx| cx.global::<TestDir>().dir.path().to_path_buf())
+}
+
+/// Attaches a game folder and selects it; with a version, its build is read too.
+pub fn attach_game(cx: &mut TestAppContext, dir: &Path, version: Option<&str>) -> Instance {
+    std::fs::create_dir_all(dir).unwrap();
+    if let Some(version) = version {
+        std::fs::write(dir.join("version.json"), format!(r#"{{"version":"{version}"}}"#)).unwrap();
+    }
+    let store = cx.update(|cx| InstanceStore::global(cx));
+    let attach = store.update(cx, |store, cx| store.attach(dir.to_path_buf(), None, cx));
+    let instance = await_in(cx, attach).expect("attached");
+    if version.is_some() {
+        let read = store.update(cx, |store, cx| store.refresh_version(&instance.id, cx));
+        await_in(cx, read);
+    }
+    instance
+}
+
 pub struct Blank;
 
 impl Render for Blank {

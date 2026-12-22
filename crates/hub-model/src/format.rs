@@ -1,7 +1,6 @@
 //! Numbers, sizes and dates written the way the Hub's language writes them.
 //!
-//! Separators and unit names come from a small table per language, matching what the web
-//! formatter gave ("850 Mo" in French). An unknown locale is written as English.
+//! An unknown locale is written as English.
 
 const NBSP: &str = "\u{a0}";
 const NARROW_NBSP: &str = "\u{202f}";
@@ -122,33 +121,6 @@ pub struct DateTime {
     pub second: u32,
 }
 
-impl DateTime {
-    /// From Unix seconds, shifted by `utc_offset_secs` (the local zone's offset, 0 for UTC).
-    pub fn from_unix(secs: i64, utc_offset_secs: i32) -> DateTime {
-        let t = secs + i64::from(utc_offset_secs);
-        let days = t.div_euclid(86_400);
-        let rem = t.rem_euclid(86_400);
-        // civil date from a day count (Hinnant's algorithm)
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z.rem_euclid(146_097);
-        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-        let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-        let year = (yoe + era * 400 + i64::from(month <= 2)) as i32;
-        DateTime {
-            year,
-            month,
-            day,
-            hour: (rem / 3_600) as u32,
-            minute: (rem % 3_600 / 60) as u32,
-            second: (rem % 60) as u32,
-        }
-    }
-}
-
 /// Date and time the way the locale writes them numerically ("12/31/2026, 3:04:05 PM" in English).
 pub fn format_date_time(dt: DateTime, locale: &str) -> String {
     let DateTime {
@@ -229,29 +201,6 @@ mod tests {
         assert_eq!(format_number(2.5, 0, "en"), "3");
         assert_eq!(format_number(0.04, 1, "en"), "0.0");
         assert_eq!(format_number(-0.04, 1, "en"), "0.0");
-    }
-
-    #[test]
-    fn converts_unix_time_to_a_calendar_date() {
-        let dt = DateTime::from_unix(0, 0);
-        assert_eq!(
-            (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second),
-            (1970, 1, 1, 0, 0, 0)
-        );
-        // 2026-12-12 15:04:05 UTC
-        let dt = DateTime::from_unix(1_797_087_845, 0);
-        assert_eq!(
-            (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second),
-            (2026, 12, 12, 15, 4, 5)
-        );
-        // leap day, shifted one hour
-        let dt = DateTime::from_unix(1_709_164_800, 3_600);
-        assert_eq!((dt.year, dt.month, dt.day, dt.hour), (2024, 2, 29, 1));
-        let dt = DateTime::from_unix(-1, 0);
-        assert_eq!(
-            (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second),
-            (1969, 12, 31, 23, 59, 59)
-        );
     }
 
     #[test]

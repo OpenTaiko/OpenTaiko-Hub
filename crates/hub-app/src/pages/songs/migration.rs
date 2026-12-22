@@ -13,7 +13,8 @@ use gpui_kit::{
     px,
 };
 use hub_core::migrate::{
-    MigrationAction, MigrationDecision, MigrationItem, MigrationPlan, SongEntry, apply_migration, plan_migration,
+    MigrationAction, MigrationDecision, MigrationItem, MigrationPlan, MigrationStatus, SongEntry, apply_migration,
+    plan_migration,
 };
 use hub_model::{
     format::{DateTime, format_date_time},
@@ -24,11 +25,15 @@ use hub_model::{
 use super::MigrationCandidate;
 use crate::{
     activity::{ActivityArea, start_job},
-    components::{BadgeTone, ButtonKind, Toast, WindowCallback, badge, divider, hub_button, progress_bar, push_toast},
+    components::{
+        BadgeTone, ButtonKind, Toast, WindowCallback, badge, dialog::hub_dialog, divider, hub_button, icon_button,
+        progress_bar, show_toast, tip,
+    },
     errors::error_toast,
-    i18n::{LocaleFonts as _, t, t_args},
+    fonts,
+    i18n::{t, t_args},
     runtime,
-    state::Backend,
+    state::backend,
     theme::{HubThemeExt as _, Palette},
 };
 
@@ -41,12 +46,12 @@ pub fn decisions(plan: &MigrationPlan, choices: &HashMap<String, MigrationAction
         .iter()
         .map(|item| MigrationDecision {
             src_rel_path: item.src.rel_path.clone(),
-            action: match item.status.as_str() {
-                "new" => MigrationAction::Move,
-                "identical" => MigrationAction::KeepGlobal,
+            action: match item.status {
+                MigrationStatus::New => MigrationAction::Move,
+                MigrationStatus::Identical => MigrationAction::KeepGlobal,
                 // path taken by another library folder: goes in under a free name
-                "blocked" => MigrationAction::KeepBoth,
-                _ => choices
+                MigrationStatus::Blocked => MigrationAction::KeepBoth,
+                MigrationStatus::Conflict => choices
                     .get(&item.src.rel_path)
                     .copied()
                     .unwrap_or(MigrationAction::KeepGlobal),
@@ -83,19 +88,22 @@ pub fn short_hash(entry: Option<&SongEntry>) -> String {
     if more > 0 { format!("{head} +{more}") } else { head }
 }
 
-/// Offset of the local time zone at `secs`.
-fn local_offset(secs: i64) -> i32 {
-    jiff::Timestamp::from_second(secs)
-        .map(|at| jiff::tz::TimeZone::system().to_offset(at).seconds())
-        .unwrap_or(0)
-}
-
 /// Last edit of a song in local time.
 pub fn edited_date(entry: Option<&SongEntry>) -> String {
-    match entry.and_then(|e| e.modified) {
-        Some(secs) => format_date_time(DateTime::from_unix(secs, local_offset(secs)), hub_i18n::locale()),
-        None => "—".into(),
-    }
+    let modified = entry.and_then(|e| e.modified);
+    let Some(at) = modified.and_then(|secs| jiff::Timestamp::from_second(secs).ok()) else {
+        return "—".into();
+    };
+    let at = jiff::tz::TimeZone::system().to_datetime(at);
+    let date_time = DateTime {
+        year: at.year().into(),
+        month: at.month() as u32,
+        day: at.day() as u32,
+        hour: at.hour() as u32,
+        minute: at.minute() as u32,
+        second: at.second() as u32,
+    };
+    format_date_time(date_time, hub_i18n::locale())
 }
 
 /// One conflict as shown; index 0 is the shared library, 1 the instance.
@@ -118,12 +126,10 @@ impl ConflictRow {
     }
 }
 
-/// The transfer dialog's body.
 pub struct MigrationDialog {
     candidate: MigrationCandidate,
     global: PathBuf,
     catalog: CatalogById,
-    loading: bool,
     applying: bool,
     plan: Option<MigrationPlan>,
     /// built with the plan
@@ -150,7 +156,6 @@ pub fn open_migration(
         candidate,
         global: global_songs,
         catalog,
-        loading: true,
         applying: false,
         plan: None,
         rows: Vec::new(),
@@ -170,10 +175,7 @@ pub fn open_migration(
         );
         let on_close = this.on_close.clone();
         let footer = this.plan.is_some().then(|| this.footer(body.clone(), cx));
-        dialog
-            .locale_fonts()
-            .title(title)
-            .w(px(900.))
+        hub_dialog(dialog, title, 900., cx)
             .keyboard(!busy)
             .overlay_closable(!busy)
             .close_button(!busy)
@@ -197,9 +199,7 @@ impl MigrationDialog {
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(backend) = cx.try_global::<Backend>() else {
-            return;
-        };
+        let backend = backend(cx);
         let guard = backend.guard.clone();
         let (src, dest) = (self.candidate.src_path.clone(), self.global.clone());
         self.task = Some(runtime::spawn_on_window(
@@ -207,11 +207,10 @@ impl MigrationDialog {
             cx,
             async move { plan_migration(&guard, &src, &dest).await },
             |this, result, window, cx| {
-                this.loading = false;
-                match result.unwrap_or_else(|panic| Err(panic.to_string().into())) {
+                match runtime::settled(result) {
                     Ok(plan) => this.set_plan(plan, cx),
                     Err(error) => {
-                        push_toast(window, cx, error_toast("songs.migrate.error", &error));
+                        show_toast(cx, error_toast("songs.migrate.error", &error));
                         this.close(window, cx);
                         (this.on_close)(window, cx);
                     }
@@ -230,15 +229,9 @@ impl MigrationDialog {
             .map(|item| ConflictRow::new(item, &self.catalog))
             .collect();
         self.plan = Some(plan);
-        self.loading = false;
         cx.notify();
     }
 
-    pub fn plan(&self) -> Option<&MigrationPlan> {
-        self.plan.as_ref()
-    }
-
-    /// The choice for one conflict.
     pub fn choice(&self, src_rel: &str) -> MigrationAction {
         self.choices
             .get(src_rel)
@@ -251,7 +244,6 @@ impl MigrationDialog {
         cx.notify();
     }
 
-    /// The same choice for every conflict.
     pub fn set_all(&mut self, action: MigrationAction, cx: &mut Context<Self>) {
         for choice in self.choices.values_mut() {
             *choice = action;
@@ -267,9 +259,7 @@ impl MigrationDialog {
         let Some(plan) = &self.plan else {
             return;
         };
-        let Some(backend) = cx.try_global::<Backend>() else {
-            return;
-        };
+        let backend = backend(cx);
         let (guard, jobs) = (backend.guard.clone(), backend.jobs.clone());
         let decisions = decisions(plan, &self.choices);
         let (src, dest) = (self.candidate.src_path.clone(), self.global.clone());
@@ -283,7 +273,7 @@ impl MigrationDialog {
             move |this, result, window, cx| {
                 job.end(cx);
                 this.applying = false;
-                match result.unwrap_or_else(|panic| Err(panic.to_string().into())) {
+                match runtime::settled(result) {
                     Ok(summary) => {
                         let message = t_args(
                             "songs.migrate.applied",
@@ -293,12 +283,12 @@ impl MigrationDialog {
                                 ("discarded", summary.discarded.into()),
                             ],
                         );
-                        push_toast(window, cx, Toast::success(message));
+                        show_toast(cx, Toast::success(message));
                         this.close(window, cx);
                         (this.on_applied)(window, cx);
                     }
                     Err(error) => {
-                        push_toast(window, cx, error_toast("songs.migrate.error", &error));
+                        show_toast(cx, error_toast("songs.migrate.error", &error));
                     }
                 }
                 cx.notify();
@@ -326,13 +316,17 @@ impl MigrationDialog {
                     }),
             )
             .child(
-                hub_button("migrate-apply", ButtonKind::Green, cx)
-                    .icon(IconName::ArrowLeftRight)
-                    .label(t("songs.migrate.apply"))
-                    .disabled(busy)
-                    .on_click(move |_, window, cx| {
-                        view.update(cx, |view, cx| view.apply(window, cx));
-                    }),
+                icon_button(
+                    "migrate-apply",
+                    ButtonKind::Green,
+                    IconName::ArrowLeftRight,
+                    "songs.migrate.apply",
+                    cx,
+                )
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    view.update(cx, |view, cx| view.apply(window, cx));
+                }),
             )
             .into_any_element()
     }
@@ -383,7 +377,7 @@ impl MigrationDialog {
                             .child(format!("{}:", t("songs.migrate.hash")))
                             .child(
                                 div()
-                                    .font_family("monospace")
+                                    .font_family(fonts::mono())
                                     .text_size(px(12.))
                                     .child(row.hashes[side_ix].clone()),
                             ),
@@ -399,32 +393,28 @@ impl MigrationDialog {
     }
 }
 
-/// The conflicting items of a plan.
 fn conflicts(plan: &MigrationPlan) -> impl Iterator<Item = &MigrationItem> {
-    plan.items.iter().filter(|item| item.status == "conflict")
+    plan.items
+        .iter()
+        .filter(|item| item.status == MigrationStatus::Conflict)
 }
 
 impl Render for MigrationDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = v_flex().id("migration").w_full().gap_4();
         let Some(plan) = self.plan.as_ref() else {
-            let body = if self.loading {
-                div()
-                    .h(px(96.))
-                    .flex()
-                    .items_center()
-                    .child(progress_bar("migration-loading", None, 100., cx))
-                    .into_any_element()
-            } else {
-                div().into_any_element()
-            };
-            return root.child(body).test_support();
+            let bar = div()
+                .h(px(96.))
+                .flex()
+                .items_center()
+                .child(progress_bar("migration-loading", None, cx));
+            return root.child(bar).test_support();
         };
         let (new_count, identical_count) = (plan.new_count, plan.identical_count);
         let blocked: Vec<String> = plan
             .items
             .iter()
-            .filter(|item| item.status == "blocked")
+            .filter(|item| item.status == MigrationStatus::Blocked)
             .map(|item| item.src.rel_path.clone())
             .collect();
         let hub = cx.hub_theme();
@@ -472,7 +462,7 @@ impl Render for MigrationDialog {
                             .pl(px(24.))
                             .text_xs()
                             .opacity(0.7)
-                            .font_family("monospace")
+                            .font_family(fonts::mono())
                             .child(rel)
                     }))
                     .test_support(),
@@ -538,9 +528,7 @@ impl Render for MigrationDialog {
                                 .gap_2()
                                 .mb(px(7.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(rel.clone()).build(window, cx)
-                                })
+                                .tooltip(tip(rel))
                                 .child(Icon::new(IconName::TriangleAlert).text_color(warning))
                                 .child(row.label.clone()),
                         )
@@ -567,6 +555,7 @@ impl Render for MigrationDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{frame, wait_until};
     use gpui_kit as gpui;
     use gpui_kit::{TestAppContext, test::TestWindowExt as _};
     use hub_core::Instance;
@@ -583,29 +572,24 @@ mod tests {
     }
 
     fn plan() -> MigrationPlan {
-        let item = |status: &str, src: SongEntry, dest: Option<SongEntry>| MigrationItem {
-            status: status.into(),
-            src,
-            dest,
-        };
+        let item = |status, src: SongEntry, dest: Option<SongEntry>| MigrationItem { status, src, dest };
         MigrationPlan {
             items: vec![
-                item("new", entry("Pop/A", &["aa"], None), None),
+                item(MigrationStatus::New, entry("Pop/A", &["aa"], None), None),
                 item(
-                    "identical",
+                    MigrationStatus::Identical,
                     entry("Pop/B", &["bb"], None),
                     Some(entry("Pop/B", &["bb"], None)),
                 ),
                 item(
-                    "conflict",
+                    MigrationStatus::Conflict,
                     entry("Pop/C", &["c1"], None),
                     Some(entry("Pop/C2", &["c2"], None)),
                 ),
-                item("blocked", entry("Pop/D", &["dd"], None), None),
+                item(MigrationStatus::Blocked, entry("Pop/D", &["dd"], None), None),
             ],
             new_count: 1,
             identical_count: 1,
-            conflict_count: 1,
             blocked_count: 1,
         }
     }
@@ -637,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn songs_are_named_and_hashed_like_before() {
+    fn songs_are_named_and_hashed() {
         let mut song = entry("Pop/Folder", &["0123456789abcdef", "ff"], None);
         let catalog = HashMap::new();
         assert_eq!(song_label(&song, &catalog), "Folder");
@@ -647,6 +631,9 @@ mod tests {
         assert_eq!(short_hash(Some(&entry("x", &["abc"], None))), "abc");
         assert_eq!(short_hash(None), "—");
         assert_eq!(edited_date(None), "—");
+        // noon UTC, in any time zone
+        song.modified = Some(1_797_076_800);
+        assert!(edited_date(Some(&song)).contains("2026"));
     }
 
     fn candidate(src: PathBuf) -> MigrationCandidate {
@@ -668,7 +655,7 @@ mod tests {
         let (c, a) = (closed.clone(), applied.clone());
         let outside = std::env::temp_dir().join("hub-app-migration-outside").join("Songs");
         cx.update_window(handle.into(), |_, window, cx| {
-            let global = cx.global::<Backend>().paths.global_songs().unwrap();
+            let global = backend(cx).paths.global_songs().unwrap();
             open_migration(
                 window,
                 cx,
@@ -684,21 +671,12 @@ mod tests {
             });
         })
         .unwrap();
-        cx.executor().allow_parking();
-        for _ in 0..400 {
-            cx.run_until_parked();
-            if closed.get() > 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_until(cx, |_| closed.get() > 0);
         assert_eq!((closed.get(), applied.get()), (1, 0));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.try_find("migration").is_none());
             assert!(window.find("on-top").visible());
-        })
-        .unwrap();
+        });
     }
 
     #[gpui::test]
@@ -710,7 +688,6 @@ mod tests {
                     candidate: candidate(PathBuf::from("/x/Songs")),
                     global: PathBuf::from("/g/Songs"),
                     catalog: Arc::default(),
-                    loading: true,
                     applying: false,
                     plan: None,
                     rows: Vec::new(),
@@ -726,8 +703,7 @@ mod tests {
             })
             .unwrap();
         dialog.update(cx, |d, cx| d.set_plan(plan(), cx));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             assert!(window.find("migrate-row-0").visible());
             assert!(window.find("migration-blocked").visible());
             assert!(
@@ -735,18 +711,15 @@ mod tests {
                 "blocked songs take no choice"
             );
             window.click("migrate-0-instance", cx);
-        })
-        .unwrap();
+        });
         cx.run_until_parked();
         assert_eq!(
             dialog.read_with(cx, |d, _| d.choice("Pop/C")),
             MigrationAction::UseInstance
         );
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             window.click("migrate-all-global", cx);
-        })
-        .unwrap();
+        });
         cx.run_until_parked();
         assert_eq!(
             dialog.read_with(cx, |d, _| d.choice("Pop/C")),

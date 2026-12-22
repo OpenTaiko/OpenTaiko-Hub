@@ -9,18 +9,11 @@ use gpui_kit::{
     component::{skeleton::Skeleton, v_flex},
     div,
 };
-use hub_core::{
-    Error,
-    game::{docs_index, open_docs_async},
-};
+use hub_core::game::{docs_index, open_docs};
 
 use crate::{
-    components::{
-        button::{ButtonKind, hub_button},
-        card::card,
-        toast::push_toast,
-    },
-    errors,
+    components::{ButtonKind, card, icon_button, show_toast},
+    errors::error_toast,
     i18n::t,
     instances::InstanceStore,
     runtime,
@@ -35,6 +28,7 @@ pub enum DocsState {
     Empty,
     Loading,
     Missing,
+    /// the instance folder with docs
     Found(PathBuf),
 }
 
@@ -43,13 +37,12 @@ pub struct DocsPage {
     instance_id: Option<String>,
     task: Option<Task<()>>,
     opening: Option<Task<()>>,
-    _subscription: Option<Subscription>,
+    _subscription: Subscription,
 }
 
 impl DocsPage {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subscription = InstanceStore::try_global(cx)
-            .map(|store| cx.observe_in(&store, window, |this, _, _, cx| this.instance_changed(cx)));
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&InstanceStore::global(cx), |this, _, cx| this.instance_changed(cx));
         let mut page = Self {
             state: DocsState::Empty,
             instance_id: None,
@@ -61,13 +54,9 @@ impl DocsPage {
         page
     }
 
-    pub fn state(&self) -> &DocsState {
-        &self.state
-    }
-
     /// Checks again only when another instance is selected.
     fn instance_changed(&mut self, cx: &mut Context<Self>) {
-        let id = InstanceStore::try_global(cx).and_then(|store| store.read(cx).active_id().map(String::from));
+        let id = InstanceStore::global(cx).read(cx).active_id().map(String::from);
         if id.is_none() || id == self.instance_id {
             return;
         }
@@ -75,9 +64,9 @@ impl DocsPage {
         self.refresh(cx);
     }
 
-    /// Looks for the selected instance's docs (`Refresh`).
+    /// Looks for the selected instance's docs.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(instance) = InstanceStore::try_global(cx).and_then(|store| store.read(cx).active().cloned()) else {
+        let Some(instance) = InstanceStore::active_instance(cx) else {
             return;
         };
         self.state = DocsState::Loading;
@@ -87,50 +76,35 @@ impl DocsPage {
         let id = instance.id.clone();
         self.task = Some(runtime::spawn_on(
             cx,
-            async move {
-                tokio::task::spawn_blocking(move || docs_index(&guard, &dir))
-                    .await
-                    .map_err(|e| Error::from(e.to_string()))
-                    .and_then(|found| found)
-            },
+            runtime::run_blocking(move || Ok(docs_index(&guard, &dir)?.map(|_| dir))),
             move |this, out, cx| {
                 // an answer for an instance no longer selected
                 if this.instance_id.as_deref() != Some(id.as_str()) {
                     return;
                 }
-                this.state = match out {
-                    Ok(Ok(Some(index))) => DocsState::Found(index),
-                    Ok(Ok(None)) => DocsState::Missing,
-                    Ok(Err(error)) => {
-                        log::error!("Failed to find the docs: {error}");
-                        DocsState::Missing
-                    }
-                    Err(_) => DocsState::Missing,
-                };
+                let found = runtime::settled(out).unwrap_or_else(|error| {
+                    log::error!("Failed to find the docs: {error}");
+                    None
+                });
+                this.state = found.map_or(DocsState::Missing, DocsState::Found);
                 cx.notify();
             },
         ));
     }
 
-    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let DocsState::Found(index) = &self.state else {
+    fn open(&mut self, cx: &mut Context<Self>) {
+        let DocsState::Found(dir) = &self.state else {
             return;
         };
         let guard = backend(cx).guard.clone();
-        self.opening = Some(runtime::spawn_on_window(
-            window,
-            cx,
-            open_docs_async(guard, index.clone()),
-            |this, out, window, cx| {
-                let opened = out.unwrap_or_else(|panic| Err(Error::from(panic.to_string())));
-                if let Err(error) = opened {
-                    log::error!("Failed to open the docs: {error}");
-                    push_toast(window, cx, errors::error_toast("docs.open_failed", &error));
-                    // gone since the check
-                    this.refresh(cx);
-                }
-            },
-        ));
+        self.opening = Some(runtime::spawn_on(cx, open_docs(guard, dir.clone()), |this, out, cx| {
+            if let Err(error) = runtime::settled(out) {
+                log::error!("Failed to open the docs: {error}");
+                show_toast(cx, error_toast("docs.open_failed", &error));
+                // gone since the check
+                this.refresh(cx);
+            }
+        }));
     }
 
     fn body(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -161,10 +135,8 @@ impl DocsPage {
                     .gap_4()
                     .child(div().child(t("docs.open_hint")))
                     .child(
-                        hub_button("docs-open", ButtonKind::Blue, cx)
-                            .icon(IconName::BookOpen)
-                            .label(t("docs.open"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open(window, cx))),
+                        icon_button("docs-open", ButtonKind::Blue, IconName::BookOpen, "docs.open", cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.open(cx))),
                     )
                     .into_any_element(),
             ),
@@ -186,23 +158,12 @@ impl Render for DocsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{await_in, wait_until};
+    use crate::test_support::{attach_game, base_dir, frame, wait_until};
     use gpui_kit as gpui;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, test::TestWindowExt as _};
 
-    fn attach(cx: &mut TestAppContext, game: PathBuf) {
-        let store = cx.update(|cx| InstanceStore::global(cx));
-        let attach = store.update(cx, |s, cx| s.attach(game, None, cx));
-        await_in(cx, attach).expect("attached");
-    }
-
-    fn base(cx: &mut TestAppContext) -> PathBuf {
-        let config = cx.update(|cx| backend(cx).paths.config_dir.clone());
-        config.parent().and_then(|p| p.parent()).unwrap().to_path_buf()
-    }
-
     fn state(cx: &mut TestAppContext, page: &Entity<DocsPage>) -> DocsState {
-        page.read_with(cx, |p, _| p.state().clone())
+        page.read_with(cx, |p, _| p.state.clone())
     }
 
     #[gpui::test]
@@ -210,39 +171,29 @@ mod tests {
         let (handle, page) = crate::test_support::open_window(cx, |window, cx| cx.new(|cx| DocsPage::new(window, cx)));
         assert_eq!(state(cx, &page), DocsState::Empty);
 
-        let root = base(cx);
+        let root = base_dir(cx);
         let plain = root.join("games").join("Plain");
-        std::fs::create_dir_all(&plain).unwrap();
-        attach(cx, plain);
+        attach_game(cx, &plain, None);
         wait_until(cx, |cx| state(cx, &page) == DocsState::Missing);
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.find("docs-missing").visible());
-        })
-        .unwrap();
+        });
 
         let documented = root.join("games").join("Documented");
         std::fs::create_dir_all(documented.join("docs")).unwrap();
         std::fs::write(documented.join("docs").join("index.html"), "<html></html>").unwrap();
-        attach(cx, documented.clone());
+        attach_game(cx, &documented, None);
         wait_until(cx, |cx| matches!(state(cx, &page), DocsState::Found(_)));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.find("docs-open").visible());
-        })
-        .unwrap();
+        });
 
         // gone since the check: toast, then missing
         std::fs::remove_file(documented.join("docs").join("index.html")).unwrap();
-        cx.update_window(handle.into(), |_, window, cx| {
-            page.update(cx, |p, cx| p.open(window, cx))
-        })
-        .unwrap();
+        page.update(cx, |p, cx| p.open(cx));
         wait_until(cx, |cx| state(cx, &page) == DocsState::Missing);
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.find("notification").visible());
-        })
-        .unwrap();
+        });
     }
 }

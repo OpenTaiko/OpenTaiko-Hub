@@ -11,12 +11,13 @@ use hub_model::indev::{game_source_zip_url, has_dotnet_sdk, PUBLISH_DIR, SOURCE_
 use hub_model::paths::BuildTarget;
 use hub_model::types::HubOs;
 
-use super::install::{finish_install, verify_install, write_version_json, InstallError, InstalledBuild};
+use super::install::{finish_install, verify_install, InstallError, InstalledBuild};
 use crate::download::{download_file, fetch_cached, ProgressFn, ProgressPayload};
 use crate::guard::Guard;
 use crate::instances::{BuildChannel, ExperimentalBuild};
 use crate::jobs::Jobs;
 use crate::procs::OutputFn;
+use crate::writes::write_version_json;
 use crate::{Error, Result};
 
 /// Compiler output kept for the log when a build fails.
@@ -56,8 +57,8 @@ impl BuildError {
     }
 }
 
-/// Head commit of a game branch, asked of GitHub now (never an old copy): a build of an
-/// old commit would be recorded as the current one.
+/// Head commit of a game branch, asked of GitHub now: a build of an old commit would be
+/// recorded as the current one.
 pub async fn fetch_branch_head_sha(cache_dir: &Path, branch: &str) -> Result<Option<String>> {
     let url = branch_url(branch);
     let bytes = fetch_cached(cache_dir, &url, true).await?;
@@ -81,7 +82,7 @@ impl OutputTail {
 /// Builds `branch` at its head commit and installs the result into the instance folder.
 /// Returns the commit built. From the `Install` stage on the files are moving into the
 /// instance, and cancelling no longer stops it.
-pub async fn build_and_install(
+async fn build_and_install(
     guard: &Guard,
     jobs: &Jobs,
     job: &str,
@@ -189,10 +190,10 @@ async fn build_steps(
     let src_zip = dir.join(SOURCE_ZIP_NAME);
     let events = on_event.clone();
     let progress: ProgressFn = Arc::new(move |p: ProgressPayload| {
-        // progress_total restarts with a retried transfer
+        // `received` restarts with a retried transfer
         events(BuildEvent::Transfer {
-            bytes: p.progress_total,
-            per_second: p.transfer_speed,
+            bytes: p.received,
+            per_second: p.per_second,
         });
         events(BuildEvent::Progress(super::install::download_percent(&p)));
     });
@@ -202,7 +203,7 @@ async fn build_steps(
         Some(job),
         &game_source_zip_url(&sha),
         &src_zip,
-        Some(3),
+        3,
         progress,
     )
     .await?;
@@ -211,21 +212,20 @@ async fn build_steps(
     enter(BuildStage::Extract);
     on_event(BuildEvent::Progress(Some(0.0)));
     let events = on_event.clone();
-    let extracted = crate::game::unzip_and_get_first_folder(guard, jobs, Some(job), &src_zip, move |percent| {
+    let extracted = crate::game::unzip_and_get_first_folder(jobs, Some(job), &src_zip, move |percent| {
         events(BuildEvent::Progress(Some(percent)))
     })
     .await?;
     tokio::fs::remove_file(&src_zip)
         .await
         .map_err(|e| Error::from(format!("Could not remove {}: {e}", src_zip.display())))?;
-    let src_folder = dir.join(SOURCE_DIR);
-    crate::fsops::merge_move_dir(guard, jobs, &extracted, &src_folder).await?;
+    crate::fsops::merge_move_dir(guard, jobs, &extracted, &dir.join(SOURCE_DIR)).await?;
 
     // 5. build; the game lands in PUBLISH_DIR beside the source
     enter(BuildStage::Build);
     on_event(BuildEvent::Progress(None));
     let rid = BuildTarget::current().rid;
-    let code = crate::procs::publish_game(guard, jobs, Some(job), &src_folder, &rid, output).await?;
+    let code = crate::procs::publish_game(jobs, Some(job), &dir, &rid, output).await?;
     if code != 0 {
         return Err(InstallError::BuildExit { code });
     }
@@ -336,12 +336,8 @@ mod tests {
     /// An instance folder the guard accepts and a build folder in the Hub's tmp folder.
     fn setup() -> (Guard, tempfile::TempDir, PathBuf, PathBuf) {
         let (guard, hub) = crate::guard::test_guard();
-        let instance = hub
-            .path()
-            .join("hub")
-            .join("OpenTaiko-0f8fad5b-d9cb-469f-a165-70867728950e");
+        let instance = guard.paths().legacy_instance().unwrap();
         std::fs::create_dir_all(&instance).unwrap();
-        guard.register_for_test(&instance);
         let build = guard.paths().tmp_dir().unwrap().join("1a2b3c4d");
         std::fs::create_dir_all(build.join(PUBLISH_DIR)).unwrap();
         (guard, hub, instance, build)
@@ -352,52 +348,27 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    #[test]
-    fn a_published_build_is_installed_with_its_docs_and_without_its_songs() {
+    #[tokio::test]
+    async fn a_published_build_is_installed_with_its_docs_and_without_its_songs() {
         let (guard, _hub, instance, build) = setup();
         let publish = build.join(PUBLISH_DIR);
         write(&publish.join("OpenTaiko.exe"), "game");
-        write(
-            &publish.join("Songs").join("01 Pop").join("Song").join("song.tja"),
-            "chart",
-        );
-        write(
-            &build.join(SOURCE_DIR).join("OpenTaiko").join("docs").join("index.md"),
-            "docs",
-        );
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        runtime
-            .block_on(install_published(
-                &guard,
-                &Jobs::default(),
-                &build,
-                &instance,
-                HubOs::Win,
-            ))
+        write(&publish.join("Songs/01 Pop/Song/song.tja"), "chart");
+        write(&build.join(SOURCE_DIR).join("OpenTaiko/docs/index.md"), "docs");
+        install_published(&guard, &Jobs::default(), &build, &instance, HubOs::Win)
+            .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(instance.join("OpenTaiko.exe")).unwrap(), "game");
-        assert!(!instance.join("Songs").join("01 Pop").exists());
-        assert_eq!(
-            std::fs::read_to_string(instance.join("docs").join("index.md")).unwrap(),
-            "docs"
-        );
+        assert!(!instance.join("Songs/01 Pop").exists());
+        assert_eq!(std::fs::read_to_string(instance.join("docs/index.md")).unwrap(), "docs");
     }
 
-    #[test]
-    fn a_build_without_the_game_is_incomplete() {
+    #[tokio::test]
+    async fn a_build_without_the_game_is_incomplete() {
         let (guard, _hub, instance, build) = setup();
         write(&build.join(PUBLISH_DIR).join("OpenTaiko.dll"), "lib");
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let error = runtime
-            .block_on(install_published(
-                &guard,
-                &Jobs::default(),
-                &build,
-                &instance,
-                HubOs::Win,
-            ))
-            .unwrap_err();
-        assert_eq!(error, InstallError::Incomplete);
+        let installed = install_published(&guard, &Jobs::default(), &build, &instance, HubOs::Win).await;
+        assert_eq!(installed, Err(InstallError::Incomplete));
     }
 
     #[test]

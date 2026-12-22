@@ -1,5 +1,4 @@
-// Runs `dotnet` to build the experimental branch, and streams its stdout/stderr lines to
-// the app so build progress can be displayed live.
+// the dotnet build of the experimental branch, and the environment of child processes
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -8,16 +7,16 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::guard::Guard;
+use hub_model::indev::{PUBLISH_DIR, SOURCE_DIR};
+
 use crate::jobs::Jobs;
+use crate::library::blocking;
 use crate::Result;
 
 /// Where a build sends its output lines, in batches.
 pub type OutputFn = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 
-// Desktop-launched Linux apps inherit a minimal PATH that usually omits the common
-// .NET SDK install locations, so `dotnet` fails to resolve even when it is installed.
-// Append those locations (without disturbing the user's own PATH order).
+// a desktop session's PATH usually lacks the .NET SDK
 #[cfg(unix)]
 fn augmented_tool_path(base_path: &str, home: Option<&str>) -> String {
     let mut dirs: Vec<String> = base_path
@@ -34,17 +33,13 @@ fn augmented_tool_path(base_path: &str, home: Option<&str>) -> String {
     dirs.join(":")
 }
 
-/// The value of `key` when it is set but not valid UTF-8. `utf8_env` leaves such a value
-/// out, so a path list built from it would lose the user's own entries: it is extended as
-/// it is instead.
+/// The value of `key` when it is not valid UTF-8, which `utf8_env` leaves out.
 #[cfg(unix)]
 pub(crate) fn non_utf8_var(key: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(key).filter(|value| value.to_str().is_none())
 }
 
-/// `list` without the entries inside the mounted AppImage, as `appimage_cleanup` does for
-/// a value it can read: kept as raw bytes, the bundled libraries and programs were passed
-/// on to the game and to dotnet.
+/// `list` without the entries inside the mounted AppImage.
 #[cfg(unix)]
 pub(crate) fn without_appimage_entries(list: &std::ffi::OsStr) -> std::ffi::OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -109,10 +104,8 @@ fn utf8_only(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)
         .collect()
 }
 
-/// Undoes what an AppImage sets up for the Hub itself. The AppImage runtime and its
-/// GTK hook point library, schema and data paths into the mounted image (and force
-/// GDK_BACKEND=x11 for the Hub's window); a program the Hub starts would load those
-/// instead of the system's own. Path lists keep their entries outside the image.
+/// Undoes what an AppImage sets up for the Hub itself: a child process must not load the
+/// image's libraries. Path lists keep their entries outside the image.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn appimage_cleanup(env: &HashMap<String, String>) -> Vec<EnvChange> {
     let mut changes = Vec::new();
@@ -137,11 +130,8 @@ pub(crate) fn appimage_cleanup(env: &HashMap<String, String>) -> Vec<EnvChange> 
     changes
 }
 
-/// The environment the game gets on Linux: the same as from the official launcher
-/// (special/linux_installer_standalone.bash in the game repository), which finds the
-/// libraries shipped next to the game through LD_LIBRARY_PATH and runs ANGLE on Vulkan.
-/// The game's bundled libraries carry no $ORIGIN path, so without this the system's
-/// copies were loaded instead, or none at all.
+/// The environment the game gets on Linux, as from its official launcher
+/// (special/linux_installer_standalone.bash): the libraries beside the game, ANGLE on Vulkan.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn game_env(env: &HashMap<String, String>, game_dir: &str) -> Vec<EnvChange> {
     let mut changes = appimage_cleanup(env);
@@ -193,10 +183,7 @@ fn kill_tree(child: &mut std::process::Child) {
     }
     #[cfg(unix)]
     {
-        // The child leads its own process group (see run_dotnet). Signalled directly: the
-        // `kill` program reads "-<pid>" as a process group or as a signal depending on
-        // which one is installed, and with the second only dotnet stopped while the
-        // compilers it started went on writing into the build folder.
+        // the child leads its own process group (see run_dotnet)
         if let Ok(group) = libc::pid_t::try_from(child.id()) {
             // SAFETY: a system call taking two integers; nothing is borrowed
             unsafe {
@@ -236,19 +223,8 @@ fn batch_lines(rx: Receiver<String>, interval: Duration, max: usize, mut send: i
     }
 }
 
-/// Runtimes the game can be built for.
-const RUNTIMES: [&str; 6] = [
-    "win-x64",
-    "win-arm64",
-    "linux-x64",
-    "linux-arm64",
-    "osx-x64",
-    "osx-arm64",
-];
-
-/// The game's publish command, with output folders `p` (game) and `b` (intermediate) in the build dir.
+/// The game's publish command, run in the source folder.
 // short output paths: the default publish folder pushes skins past the windows path limit
-// args fixed here: dotnet runs whatever its arguments name
 // no node reuse or compiler server: they hold the output pipes open
 fn publish_args(build_dir: &Path, rid: &str) -> Vec<String> {
     vec![
@@ -261,7 +237,7 @@ fn publish_args(build_dir: &Path, rid: &str) -> Vec<String> {
         "--runtime".into(),
         rid.into(),
         "--output".into(),
-        build_dir.join("p").to_string_lossy().into_owned(),
+        build_dir.join(PUBLISH_DIR).to_string_lossy().into_owned(),
         format!(
             "-p:OutDir={}{}",
             build_dir.join("b").display(),
@@ -272,9 +248,7 @@ fn publish_args(build_dir: &Path, rid: &str) -> Vec<String> {
     ]
 }
 
-/// Files MSBuild, NuGet and the SDK look for in the project's folder and every folder
-/// above it: an `<Exec>` in a Directory.Build.targets, or a package feed in a NuGet.Config,
-/// would be picked up by the build. The game's repository has none of its own.
+/// Files MSBuild, NuGet and the SDK look for in every folder above the project.
 const INHERITED_BUILD_FILES: [&str; 7] = [
     "directory.build.props",
     "directory.build.targets",
@@ -285,77 +259,18 @@ const INHERITED_BUILD_FILES: [&str; 7] = [
     "global.json",
 ];
 
-/// A build's source folder, and the files the downloaded archive brought into it.
-type SourceListing = (PathBuf, std::collections::HashSet<PathBuf>);
-
-/// The listing of each build's source folder (see fsops.rs `merge_move_dir`).
-fn sources() -> &'static std::sync::Mutex<Vec<SourceListing>> {
-    static SOURCES: std::sync::OnceLock<std::sync::Mutex<Vec<SourceListing>>> = std::sync::OnceLock::new();
-    SOURCES.get_or_init(Default::default)
-}
-
-pub(crate) fn remember_source(src: &Path, files: std::collections::HashSet<PathBuf>) {
-    sources()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((src.to_path_buf(), files));
-}
-
-/// Refuses a source folder holding a file the downloaded archive did not bring, or one
-/// the Hub did not fill from a downloaded archive at all. MSBuild reads far more than the
-/// project: anything in `obj`, a `.csproj.user`, the props of a referenced project, and
-/// any `.cs` file is compiled into the game. A list of names to refuse could not keep up
-/// with that; the archive's own listing can.
-fn check_source(src: &Path) -> Result<(), String> {
-    let listed = {
-        let sources = sources().lock().unwrap_or_else(|e| e.into_inner());
-        sources
-            .iter()
-            .find(|(folder, _)| crate::guard::same_path(folder, src))
-            .map(|(_, files)| files.clone())
-    };
-    let Some(listed) = listed else {
-        return Err(format!(
-            "Refusing to build in {}: its source is not one the Hub downloaded",
-            src.display()
-        ));
-    };
-    let mut added: Vec<PathBuf> = crate::fsops::files_under(src)
-        .into_iter()
-        .filter(|file| !listed.contains(file))
-        .collect();
-    added.sort();
-    match added.first() {
-        Some(file) => Err(format!(
-            "Refusing to build: {} is not part of the downloaded source",
-            src.join(file).display()
-        )),
-        None => Ok(()),
-    }
-}
-
-/// The first file of INHERITED_BUILD_FILES the build of `src` would read from a folder the
-/// Hub fills: project folder, source folder, build folder and the temp folder holding it.
-// folders above are the user's own
-fn inherited_build_file(src: &Path) -> Option<PathBuf> {
-    let build_dir = src.parent()?;
-    let folders = [
-        src.join("OpenTaiko"),
-        src.to_path_buf(),
-        build_dir.to_path_buf(),
-        build_dir.parent()?.to_path_buf(),
-    ];
-    folders.iter().find_map(|dir| {
-        std::fs::read_dir(dir)
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| INHERITED_BUILD_FILES.contains(&n.to_ascii_lowercase().as_str()))
-            })
-    })
+/// The first of INHERITED_BUILD_FILES in the folder holding `build_dir`, where another
+/// program can leave one.
+fn inherited_build_file(build_dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(build_dir.parent()?)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| INHERITED_BUILD_FILES.contains(&n.to_ascii_lowercase().as_str()))
+        })
 }
 
 /// Lists the installed .NET SDKs, one per line, as `dotnet --list-sdks` prints them.
@@ -363,50 +278,37 @@ fn inherited_build_file(src: &Path) -> Option<PathBuf> {
 pub async fn list_dotnet_sdks(jobs: &Jobs, job: Option<&str>, on_output: OutputFn) -> Result<i32> {
     let cancel = jobs.token(job);
     let _running = jobs.in_flight();
-    Ok(run_dotnet(vec!["--list-sdks".into()], None, cancel, on_output).await?)
+    run_dotnet(vec!["--list-sdks".into()], None, cancel, on_output).await
 }
 
-/// Builds the game from source for `rid`. `src_dir` is the `s` folder of a build folder
-/// the Hub created and extracted the downloaded source into; the published game lands in
-/// `p` beside it. Returns dotnet's exit code.
+/// Builds the game for `rid` from the source in `s` of `build_dir`; the published game lands
+/// in `p` beside it. Returns dotnet's exit code.
 pub async fn publish_game(
-    guard: &Guard,
     jobs: &Jobs,
     job: Option<&str>,
-    src_dir: &Path,
+    build_dir: &Path,
     rid: &str,
     on_output: OutputFn,
 ) -> Result<i32> {
     let cancel = jobs.token(job);
-    if !RUNTIMES.contains(&rid) {
-        return Err(format!("Refusing to build for {}", rid).into());
-    }
-    let src = guard.build_source_dir(src_dir)?;
-    let build_dir = src
-        .parent()
-        .ok_or("The build folder could not be resolved")?
-        .to_path_buf();
-    if let Some(found) = inherited_build_file(&src) {
+    if let Some(found) = inherited_build_file(build_dir) {
         return Err(format!("Refusing to build: {} would be read by the build", found.display()).into());
     }
-    let checked_src = src.clone();
-    crate::library::blocking(move || check_source(&checked_src)).await?;
-    // Closing the window waits until a cancelled build is gone
+    // closing the window waits until a cancelled build is gone
     let _running = jobs.in_flight();
-    Ok(run_dotnet(publish_args(&build_dir, rid), Some(src), cancel, on_output).await?)
+    let src = build_dir.join(SOURCE_DIR);
+    run_dotnet(publish_args(build_dir, rid), Some(src), cancel, on_output).await
 }
 
-/// Runs `dotnet` and streams its output. Only the two functions above call it, with
-/// arguments of their own.
+/// Runs `dotnet` and streams its output.
 async fn run_dotnet(
     args: Vec<String>,
     cwd: Option<PathBuf>,
     cancel: crate::jobs::CancelToken,
     on_output: OutputFn,
-) -> Result<i32, String> {
-    let program = "dotnet".to_string();
-    tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new(&program);
+) -> Result<i32> {
+    blocking(move || {
+        let mut cmd = Command::new("dotnet");
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -435,7 +337,7 @@ async fn run_dotnet(
             apply_env(&mut cmd, cleanup);
             let home = env.get("HOME").map(String::as_str);
             match non_utf8_var("PATH") {
-                // Kept as it is: read as missing, the dotnet locations alone replaced it
+                // extended as it is
                 Some(raw) => cmd.env(
                     "PATH",
                     extend_raw_path(without_appimage_entries(&raw), &tool_dirs(home)),
@@ -444,12 +346,9 @@ async fn run_dotnet(
             };
         }
 
-        let mut child = cmd.spawn().map_err(|e| format!("Failed to start {}: {}", program, e))?;
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to start dotnet: {e}"))?;
 
-        // Both streams feed one batcher, which sends what arrived every
-        // OUTPUT_INTERVAL. Each message makes the app redraw, and MSBuild prints thousands
-        // of lines, so one message per line kept the window busy for the whole build. The
-        // batcher ends once both streams have closed.
+        // batched: each message redraws, and MSBuild prints thousands of lines
         let (tx, rx) = mpsc::channel::<String>();
         let readers: Vec<_> = [
             child
@@ -482,15 +381,14 @@ async fn run_dotnet(
         let status = loop {
             if let Some(status) = child
                 .try_wait()
-                .map_err(|e| format!("Failed to wait for {}: {}", program, e))?
+                .map_err(|e| format!("Failed to wait for dotnet: {e}"))?
             {
                 break status;
             }
             if cancel.is_cancelled() {
                 // stop the whole process tree
                 kill_tree(&mut child);
-                // The output readers are not waited for: a process outside the tree can
-                // still hold a pipe open
+                // the readers are not waited for: another process can hold a pipe open
                 return Err(crate::jobs::CANCELLED.to_string());
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -506,7 +404,6 @@ async fn run_dotnet(
         Ok(status.code().unwrap_or(-1))
     })
     .await
-    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -664,7 +561,7 @@ mod batch_tests {
 
 #[cfg(test)]
 mod arg_tests {
-    use super::{check_source, inherited_build_file, publish_args, remember_source, RUNTIMES};
+    use super::{inherited_build_file, publish_args};
     use std::path::Path;
 
     #[test]
@@ -683,67 +580,19 @@ mod arg_tests {
         assert!(args.contains(&"-p:UseSharedCompilation=false".to_string()));
     }
 
-    // MSBuild reads far more than the project: what an archive imported into the build
-    // folder put in `obj`, a `.csproj.user`, a referenced project's props
     #[test]
-    fn only_the_downloaded_source_is_built() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("1a2b3c4d").join("s");
-        std::fs::create_dir_all(src.join("OpenTaiko")).unwrap();
-        std::fs::write(src.join("OpenTaiko").join("OpenTaiko.csproj"), "<Project/>").unwrap();
-        // Not filled from a downloaded archive at all
-        assert!(check_source(&src).is_err());
-
-        remember_source(&src, crate::fsops::files_under(&src));
-        assert!(check_source(&src).is_ok());
-        for planted in [
-            "OpenTaiko/obj/OpenTaiko.csproj.evil.targets",
-            "OpenTaiko/OpenTaiko.csproj.user",
-            "FDK/Directory.Build.props",
-        ] {
-            let path = src.join(planted);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, "<Project/>").unwrap();
-            let refused = check_source(&src).expect_err(planted);
-            assert!(refused.contains("not part of the downloaded source"), "{refused}");
-            std::fs::remove_file(&path).unwrap();
-        }
-        assert!(check_source(&src).is_ok());
-    }
-
-    #[test]
-    fn a_build_file_in_a_folder_the_hub_fills_stops_the_build() {
+    fn a_build_file_left_beside_the_build_folder_stops_the_build() {
         let tmp = tempfile::tempdir().unwrap();
         let build = tmp.path().join("tmp").join("1a2b3c4d");
-        let src = build.join("s");
-        std::fs::create_dir_all(src.join("OpenTaiko")).unwrap();
-        assert_eq!(inherited_build_file(&src), None);
+        std::fs::create_dir_all(&build).unwrap();
+        // above the Hub's temporary folder, or from the game's own source
+        std::fs::write(tmp.path().join("global.json"), "{}").unwrap();
+        std::fs::write(build.join("NuGet.Config"), "").unwrap();
+        assert_eq!(inherited_build_file(&build), None);
 
-        // What the build reads first: the project's folder and the source folder
-        for (dir, name) in [
-            (src.join("OpenTaiko"), "Directory.Build.props"),
-            (src.clone(), "NuGet.Config"),
-            (build.clone(), "global.json"),
-        ] {
-            let planted = dir.join(name);
-            std::fs::write(&planted, "<Project/>").unwrap();
-            assert_eq!(inherited_build_file(&src), Some(planted.clone()));
-            std::fs::remove_file(&planted).unwrap();
-        }
         let planted = tmp.path().join("tmp").join("Directory.Build.Targets");
         std::fs::write(&planted, "<Project/>").unwrap();
-        assert_eq!(inherited_build_file(&src), Some(planted.clone()));
-        std::fs::remove_file(&planted).unwrap();
-
-        // Above the Hub's temporary folder is the user's own
-        std::fs::write(tmp.path().join("global.json"), "{}").unwrap();
-        assert_eq!(inherited_build_file(&src), None);
-    }
-
-    #[test]
-    fn only_known_runtimes_are_built() {
-        assert!(RUNTIMES.contains(&"win-x64") && RUNTIMES.contains(&"osx-arm64"));
-        assert!(!RUNTIMES.contains(&"linux-Unsupported"));
+        assert_eq!(inherited_build_file(&build), Some(planted));
     }
 }
 

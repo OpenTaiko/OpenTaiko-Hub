@@ -3,16 +3,15 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Rgba, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window,
+    AnyElement, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Rgba, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IndexPath, Sizable as _,
         color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
         h_flex,
         input::{Input, InputEvent, InputState},
-        searchable_list::SearchableListItem,
         select::{Select, SelectEvent, SelectState},
         v_flex,
     },
@@ -23,7 +22,8 @@ use gpui_kit::{
 use hub_model::boxdef::{BOX_LANGS, BoxDefDoc, as_color};
 
 use crate::{
-    components::{ButtonKind, hub_button},
+    components::{ButtonKind, Choice, icon_button, pressable, tip},
+    fonts,
     i18n::t,
     theme::{HubThemeExt as _, Palette},
 };
@@ -126,11 +126,8 @@ pub struct BoxDefProps {
     pub read_only: bool,
 }
 
-/// The form asks for the file to be written.
-#[derive(Clone, Debug, PartialEq)]
-pub enum BoxDefEditorEvent {
-    Save(String),
-}
+/// The file text to save.
+pub struct SaveBoxDef(pub String);
 
 /// One text field of the form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -190,26 +187,6 @@ impl Field {
     }
 }
 
-/// A language of the translation picker.
-#[derive(Clone)]
-struct LangItem {
-    code: &'static str,
-    title: SharedString,
-}
-
-impl SearchableListItem for LangItem {
-    type Value = &'static str;
-
-    fn title(&self) -> SharedString {
-        self.title.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.code
-    }
-}
-
-/// The box.def form.
 pub struct BoxDefEditor {
     props: BoxDefProps,
     doc: Option<BoxDefDoc>,
@@ -221,13 +198,13 @@ pub struct BoxDefEditor {
     lang: &'static str,
     inputs: Vec<(Field, Entity<InputState>)>,
     colors: Vec<Entity<ColorPickerState>>,
-    lang_select: Entity<SelectState<Vec<LangItem>>>,
+    lang_select: Entity<SelectState<Vec<Choice<&'static str>>>>,
     /// placeholders last given to the inputs
     placeholders: HashMap<Field, SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<BoxDefEditorEvent> for BoxDefEditor {}
+impl EventEmitter<SaveBoxDef> for BoxDefEditor {}
 
 impl BoxDefEditor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -249,7 +226,7 @@ impl BoxDefEditor {
                 move |this: &mut Self, input, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change) {
                         let value = input.read(cx).value().to_string();
-                        // type=number parity: no number, no directive
+                        // no number, no directive
                         let value = if is_number { number_value(&value) } else { &value };
                         let key = field.key(this.lang);
                         this.set(&key, value, cx);
@@ -272,19 +249,19 @@ impl BoxDefEditor {
             ));
             colors.push(picker);
         }
-        let items: Vec<LangItem> = BOX_LANGS
+        let items: Vec<Choice<&'static str>> = BOX_LANGS
             .iter()
-            .map(|l| LangItem {
-                code: l.code,
+            .map(|l| Choice {
+                value: l.code,
                 title: format!("{} ({})", l.code, l.name).into(),
             })
             .collect();
-        let selected = items.iter().position(|l| l.code == DEFAULT_LANG).map(IndexPath::new);
+        let selected = items.iter().position(|l| l.value == DEFAULT_LANG).map(IndexPath::new);
         let lang_select = cx.new(|cx| SelectState::new(items, selected, window, cx));
         subscriptions.push(cx.subscribe_in(
             &lang_select,
             window,
-            |this: &mut Self, _, event: &SelectEvent<Vec<LangItem>>, window, cx| {
+            |this: &mut Self, _, event: &SelectEvent<Vec<Choice<&'static str>>>, window, cx| {
                 if let SelectEvent::Confirm(Some(code)) = event {
                     this.lang = code;
                     this.fill(true, window, cx);
@@ -324,6 +301,12 @@ impl BoxDefEditor {
         cx.notify();
     }
 
+    /// Forgets the file and its edits; call when another folder is shown.
+    pub fn clear(&mut self) {
+        self.props = BoxDefProps::default();
+        self.loaded_from = None;
+    }
+
     /// Drops the edits: the form shows the file text again.
     pub fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.props.text.is_some() {
@@ -349,7 +332,7 @@ impl BoxDefEditor {
         }
     }
 
-    /// Edits a new selection would throw away (old `unsavedBoxDef`).
+    /// Edits a new selection would throw away.
     pub fn is_unsaved(&self) -> bool {
         self.is_dirty() && !self.props.read_only
     }
@@ -439,8 +422,13 @@ impl BoxDefEditor {
             .into_any_element()
     }
 
-    fn label(text: SharedString) -> AnyElement {
-        div().text_size(px(11.5)).opacity(0.8).child(text).into_any_element()
+    /// `content` under a small label.
+    fn labelled(label: impl IntoElement, content: impl IntoElement) -> Div {
+        v_flex()
+            .gap(px(2.))
+            .min_w_0()
+            .child(div().text_size(px(11.5)).opacity(0.8).child(label))
+            .child(content)
     }
 
     fn group(legend: SharedString, body: impl IntoElement, cx: &Context<Self>) -> AnyElement {
@@ -465,14 +453,17 @@ impl BoxDefEditor {
         cx: &mut Context<Self>,
         toggle: impl Fn(&mut Self) + 'static,
     ) -> AnyElement {
-        h_flex()
+        let toggle = cx.listener(move |this, _, _, cx| {
+            toggle(this);
+            cx.notify();
+        });
+        let line = h_flex()
             .id(id)
             .items_center()
             .gap(px(6.))
             .py(px(2.))
             .text_size(px(12.))
             .font_weight(FontWeight::BOLD)
-            .cursor_pointer()
             .child(
                 Icon::new(if open {
                     IconName::ChevronDown
@@ -482,13 +473,8 @@ impl BoxDefEditor {
                 .size(px(11.))
                 .text_color(cx.hub_theme().text().opacity(0.6)),
             )
-            .child(text)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                toggle(this);
-                cx.notify();
-            }))
-            .test_support()
-            .into_any_element()
+            .child(text);
+        pressable(line, toggle, cx).test_support().into_any_element()
     }
 
     fn swatch(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -512,6 +498,17 @@ impl BoxDefEditor {
                 .accessibility_label(t(label))
                 .into_any_element()
         };
+        let clear = div()
+            .id(SharedString::from(format!("box-color-clear-{index}")))
+            .opacity(0.5)
+            .hover(|s| s.opacity(1.))
+            .focus(|s| s.opacity(1.))
+            .child(Icon::new(IconName::Close).size(px(11.)))
+            .tooltip(tip(t("songs.box.clear")));
+        let on_clear = cx.listener(move |this, _, window, cx| {
+            this.set(key, "", cx);
+            this.colors[index].update(cx, |state, cx| state.clear_value(window, cx));
+        });
         h_flex()
             .id(SharedString::from(format!("box-color-{index}")))
             .items_center()
@@ -521,23 +518,7 @@ impl BoxDefEditor {
             .child(picker)
             .child(div().truncate().min_w_0().child(t(label)))
             .when(current.is_some() && !read_only, |row| {
-                row.child(
-                    div()
-                        .id(SharedString::from(format!("box-color-clear-{index}")))
-                        .text_size(px(11.))
-                        .opacity(0.5)
-                        .hover(|s| s.opacity(1.))
-                        .cursor_pointer()
-                        .child(Icon::new(IconName::Close).size(px(11.)))
-                        .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(t("songs.box.clear")).build(window, cx)
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.set(key, "", cx);
-                            this.colors[index].update(cx, |state, cx| state.clear_value(window, cx));
-                        }))
-                        .test_support(),
-                )
+                row.child(pressable(clear, on_clear, cx).test_support())
             })
             .test_support()
             .into_any_element()
@@ -582,32 +563,30 @@ impl Render for BoxDefEditor {
                 )
             });
 
+        let help = div()
+            .id("box-genre-help")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(16.))
+            .rounded_full()
+            .border_1()
+            .border_color(hub.text())
+            .text_size(px(9.5))
+            .font_weight(FontWeight::BOLD)
+            .opacity(0.8)
+            .hover(|s| s.opacity(1.))
+            .focus(|s| s.opacity(1.))
+            .child("?");
+        let toggle_help = cx.listener(|this, _, _, cx| {
+            this.genre_help = !this.genre_help;
+            cx.notify();
+        });
         let genre_label = h_flex()
             .items_center()
             .gap(px(4.))
-            .child(Self::label(t("songs.box.genre")))
-            .child(
-                div()
-                    .id("box-genre-help")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(16.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(hub.text())
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::BOLD)
-                    .opacity(0.65)
-                    .hover(|s| s.opacity(1.))
-                    .cursor_pointer()
-                    .child("?")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.genre_help = !this.genre_help;
-                        cx.notify();
-                    }))
-                    .test_support(),
-            );
+            .child(t("songs.box.genre"))
+            .child(pressable(help, toggle_help, cx).test_support());
 
         let description = v_flex()
             .gap(px(5.))
@@ -623,38 +602,25 @@ impl Render for BoxDefEditor {
             .grid()
             .grid_cols(2)
             .gap(px(6.))
-            .children(NUMBERS.iter().enumerate().map(|(i, (_, label))| {
-                v_flex()
-                    .gap(px(2.))
-                    .min_w_0()
-                    .child(Self::label(t(label)))
-                    .child(self.input(Field::Number(i)))
-            }))
-            .child(
-                v_flex()
-                    .col_span_full()
-                    .gap(px(2.))
-                    .child(Self::label(t("songs.box.scene")))
-                    .child(self.input(Field::Scene)),
-            );
+            .children(
+                NUMBERS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, label))| Self::labelled(t(label), self.input(Field::Number(i)))),
+            )
+            .child(Self::labelled(t("songs.box.scene"), self.input(Field::Scene)).col_span_full());
 
         let langs = v_flex()
             .gap(px(5.))
             .pl(px(8.))
-            .child(
-                v_flex().gap(px(2.)).child(Self::label(t("songs.box.language"))).child(
-                    Select::new(&self.lang_select)
-                        .id("box-lang")
-                        .small()
-                        .disabled(read_only),
-                ),
-            )
-            .child(
-                v_flex()
-                    .gap(px(2.))
-                    .child(Self::label(t("songs.box.name")))
-                    .child(self.input(Field::LangTitle)),
-            )
+            .child(Self::labelled(
+                t("songs.box.language"),
+                Select::new(&self.lang_select)
+                    .id("box-lang")
+                    .small()
+                    .disabled(read_only),
+            ))
+            .child(Self::labelled(t("songs.box.name"), self.input(Field::LangTitle)))
             .children((1..=3).map(|n| self.input(Field::LangLine(n))));
 
         let others_count = others.len();
@@ -665,7 +631,7 @@ impl Render for BoxDefEditor {
                 h_flex()
                     .gap(px(6.))
                     .text_size(px(11.5))
-                    .child(div().flex_none().opacity(0.75).font_family("monospace").child(key))
+                    .child(div().flex_none().opacity(0.75).font_family(fonts::mono()).child(key))
                     .child(div().truncate().min_w_0().child(value))
             }));
 
@@ -684,20 +650,11 @@ impl Render for BoxDefEditor {
                         .child(t("songs.box.official_locked")),
                 )
             })
+            .child(Self::labelled(t("songs.box.name"), self.input(Field::Title)))
             .child(
-                v_flex()
-                    .gap(px(2.))
-                    .child(Self::label(t("songs.box.name")))
-                    .child(self.input(Field::Title)),
-            )
-            .child(
-                v_flex()
-                    .gap(px(2.))
-                    .child(genre_label)
-                    .child(self.input(Field::Genre))
-                    .when(self.genre_help, |this| {
-                        this.child(div().text_size(px(12.)).opacity(0.75).child(t("songs.box.genre_help")))
-                    }),
+                Self::labelled(genre_label, self.input(Field::Genre)).when(self.genre_help, |this| {
+                    this.child(div().text_size(px(12.)).opacity(0.75).child(t("songs.box.genre_help")))
+                }),
             )
             .child(Self::group(t("songs.box.description"), description, cx))
             .child(Self::group(t("songs.box.colors"), swatches, cx))
@@ -729,15 +686,19 @@ impl Render for BoxDefEditor {
                         .items_center()
                         .gap_2()
                         .child(
-                            hub_button("box-save", ButtonKind::Green, cx)
-                                .icon(IconName::Save)
-                                .label(t("songs.folder.save_box"))
-                                .disabled(!dirty || self.props.saving)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(text) = this.text() {
-                                        cx.emit(BoxDefEditorEvent::Save(text));
-                                    }
-                                })),
+                            icon_button(
+                                "box-save",
+                                ButtonKind::Green,
+                                IconName::Save,
+                                "songs.folder.save_box",
+                                cx,
+                            )
+                            .disabled(!dirty || self.props.saving)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(text) = this.text() {
+                                    cx.emit(SaveBoxDef(text));
+                                }
+                            })),
                         )
                         .when(dirty, |row| {
                             row.child(div().text_size(px(12.)).opacity(0.7).child(t("songs.folder.unsaved")))
@@ -751,6 +712,7 @@ impl Render for BoxDefEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::frame;
     use gpui_kit as gpui;
     use gpui_kit::{TestAppContext, test::TestWindowExt as _};
     use std::{cell::RefCell, rc::Rc};
@@ -825,8 +787,7 @@ mod tests {
         let saved = Rc::new(RefCell::new(Vec::new()));
         let sink = saved.clone();
         cx.update(|cx| {
-            cx.subscribe(&editor, move |_, event: &BoxDefEditorEvent, _| {
-                let BoxDefEditorEvent::Save(text) = event;
+            cx.subscribe(&editor, move |_, SaveBoxDef(text), _| {
                 sink.borrow_mut().push(text.clone());
             })
             .detach();
@@ -844,11 +805,9 @@ mod tests {
 
         editor.update(cx, |e, cx| e.set("#TITLE", "New", cx));
         assert!(editor.read_with(cx, |e, _| e.is_unsaved()));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, cx| {
             window.click("box-save", cx);
-        })
-        .unwrap();
+        });
         cx.run_until_parked();
         assert_eq!(saved.borrow().as_slice(), ["#TITLE:New\r\n#FOO:1\r\n"]);
 

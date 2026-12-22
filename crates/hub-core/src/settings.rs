@@ -46,15 +46,6 @@ fn string_at(json: Option<&Value>, key: &str) -> Option<String> {
     json?.get(key)?.as_str().map(String::from)
 }
 
-/// The three files of Hub 0.2 and earlier, as one value.
-pub fn from_legacy_files(theme: Option<&Value>, mode: Option<&Value>, language: Option<&Value>) -> HubSettings {
-    HubSettings {
-        theme: string_at(theme, "theme"),
-        mode: string_at(mode, "thememode"),
-        locale: string_at(language, "locale"),
-    }
-}
-
 /// The preferences, loaded once; saves never overlap.
 pub struct Settings {
     dir: PathBuf,
@@ -66,18 +57,19 @@ impl Settings {
     /// (moving them over once). Blocking.
     pub fn load(config_dir: &Path) -> Self {
         let stored = read_json(&config_dir.join(SETTINGS_FILE));
+        let legacy = |file: &str, key: &str| string_at(read_json(&config_dir.join(file)).as_ref(), key);
         let current = match &stored {
-            Some(json) => HubSettings {
-                theme: string_at(Some(json), "theme"),
-                mode: string_at(Some(json), "mode"),
-                locale: string_at(Some(json), "locale"),
+            Some(_) => HubSettings {
+                theme: string_at(stored.as_ref(), "theme"),
+                mode: string_at(stored.as_ref(), "mode"),
+                locale: string_at(stored.as_ref(), "locale"),
             },
-            // legacy files: read once, left in place
-            None => from_legacy_files(
-                read_json(&config_dir.join("theme.json")).as_ref(),
-                read_json(&config_dir.join("thememode.json")).as_ref(),
-                read_json(&config_dir.join("language.json")).as_ref(),
-            ),
+            // the three files of Hub 0.2 and earlier: read once, left in place
+            None => HubSettings {
+                theme: legacy("theme.json", "theme"),
+                mode: legacy("thememode.json", "thememode"),
+                locale: legacy("language.json", "locale"),
+            },
         };
         let settings = Self {
             dir: config_dir.to_path_buf(),
@@ -111,7 +103,10 @@ impl Settings {
 
     fn write(&self, settings: &HubSettings) -> Result<()> {
         let text = serde_json::to_string(settings).map_err(|e| e.to_string())?;
-        crate::writes::write_settings_file(&self.dir, SETTINGS_FILE, &text)
+        Ok(crate::writes::write_atomic(
+            &self.dir.join(SETTINGS_FILE),
+            text.as_bytes(),
+        )?)
     }
 }
 
@@ -177,7 +172,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(SETTINGS_FILE), "{ cut").unwrap();
         std::fs::write(tmp.path().join("theme.json"), r#"{"theme":"sakura"}"#).unwrap();
-        // unreadable counts as missing, as the old Hub read it
+        // unreadable counts as missing
         assert_eq!(Settings::load(tmp.path()).get().theme.as_deref(), Some("sakura"));
     }
 }

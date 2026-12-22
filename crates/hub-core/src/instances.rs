@@ -1,7 +1,6 @@
 // Registry of managed OpenTaiko instances, kept in instances.json in the config folder.
 // `channel == None` means no build has been installed into the folder yet.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -25,9 +24,9 @@ fn new_instance(path: &Path, name: String, channel: Option<BuildChannel>) -> Ins
     }
 }
 
-/// Paths compare as the old Hub compared them: slashes and a trailing separator ignored,
-/// Windows paths without regard to case.
-pub fn normalize_path(path: &str) -> String {
+/// Paths compare without regard to slashes and a trailing separator, Windows paths without
+/// regard to case.
+fn normalize_path(path: &str) -> String {
     let normalized = path.replace('/', "\\");
     let normalized = normalized.trim_end_matches('\\');
     let bytes = normalized.as_bytes();
@@ -42,7 +41,7 @@ pub fn normalize_path(path: &str) -> String {
 
 /// "OpenTaiko", then "OpenTaiko (2)", "OpenTaiko (3)"… for an instance created without a
 /// name. The folder keeps its unique name; this is only what the user reads.
-pub fn default_instance_name<S: AsRef<str>>(taken: &[S]) -> String {
+fn default_instance_name<S: AsRef<str>>(taken: &[S]) -> String {
     let names: std::collections::HashSet<String> = taken.iter().map(|n| n.as_ref().trim().to_lowercase()).collect();
     if !names.contains("opentaiko") {
         return "OpenTaiko".to_string();
@@ -55,20 +54,15 @@ pub fn default_instance_name<S: AsRef<str>>(taken: &[S]) -> String {
 }
 
 /// The list and selection decided from what was stored plus what is on disk.
-#[derive(Debug)]
-pub struct Resolved {
-    pub list: Vec<Instance>,
-    pub active_id: Option<String>,
-    pub adopted: bool,
+struct Resolved {
+    list: Vec<Instance>,
+    active_id: Option<String>,
+    adopted: bool,
 }
 
-/// Decides the instance list and the selected instance. All IO is passed in, so the
-/// upgrade paths can be tested.
-///
-/// The registry lives in the shared config folder, so it can already exist (written by
-/// another Hub build) while this install's own game folder has never been added. Adoption
-/// therefore runs on every load, not only when the registry is missing.
-pub fn resolve_instances(
+/// Decides the instance list and the selected instance; Hub 0.1's game folder is added on any
+/// load that does not list it yet.
+fn resolve_instances(
     stored: Vec<Instance>,
     stored_active_id: Option<&str>,
     legacy_path: Option<&str>,
@@ -87,8 +81,6 @@ pub fn resolve_instances(
             list.push(instance);
         }
     }
-    // A freshly adopted folder is this install's own game, so it is selected. Otherwise
-    // the stored selection, falling back to an instance that still exists on disk.
     let active = adopted
         .clone()
         .or_else(|| {
@@ -115,8 +107,6 @@ pub struct Instances {
     config_dir: PathBuf,
     list: Vec<Instance>,
     active_id: Option<String>,
-    /// Version read from each instance's game (None: no build detected).
-    versions: HashMap<String, Option<String>>,
 }
 
 impl Instances {
@@ -129,7 +119,7 @@ impl Instances {
         let data = read(&file).or_else(|| {
             // no registry yet, or one that cannot be read: the copy beats starting over
             found = false;
-            let copy = read(&file.with_file_name(format!("{}.bak", crate::writes::INSTANCE_LIST)));
+            let copy = read(&crate::writes::backup_path(&file));
             if copy.is_some() {
                 log::warn!("The instance list could not be read; using its previous copy");
             }
@@ -170,7 +160,6 @@ impl Instances {
             config_dir: paths.config_dir.clone(),
             list: resolved.list,
             active_id: resolved.active_id,
-            versions: HashMap::new(),
         };
         if changed {
             if let Err(e) = instances.persist() {
@@ -187,7 +176,7 @@ impl Instances {
             instances: self.list.clone(),
         };
         let text = serde_json::to_string_pretty(&registry).map_err(|e| e.to_string())?;
-        crate::writes::write_settings_file(&self.config_dir, crate::writes::INSTANCE_LIST, &text)
+        Ok(crate::writes::write_instance_list(&self.config_dir, &text)?)
     }
 
     pub fn list(&self) -> &[Instance] {
@@ -235,8 +224,7 @@ impl Instances {
         self.update(id, |inst| inst.name = name)
     }
 
-    /// Adds the folder `Guard::create_instance_dir` just made (see `create_instance_folder`)
-    /// and selects it.
+    /// Adds the folder `Guard::create_instance_dir` just made and selects it.
     pub fn add_created(&mut self, path: &Path, name: Option<&str>) -> Result<Instance> {
         let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(name) => name.to_string(),
@@ -274,49 +262,27 @@ impl Instances {
     /// Removes the instance from the registry only; no files are deleted.
     pub fn detach(&mut self, id: &str) -> Result<()> {
         self.list.retain(|inst| inst.id != id);
-        self.versions.remove(id);
         if self.active_id.as_deref() == Some(id) {
             self.active_id = self.list.first().map(|inst| inst.id.clone());
         }
         self.persist()
     }
 
-    /// The version last read from the instance's game, if it was read.
-    pub fn version(&self, id: &str) -> Option<Option<&str>> {
-        self.versions.get(id).map(|v| v.as_deref())
-    }
-
-    /// Records the version read for an instance (`binver::read_instance_version`). A build
-    /// without recorded channel can only be a stable or manual install, and is marked so.
-    pub fn record_version(&mut self, id: &str, version: Option<String>) -> Result<()> {
-        let mark_stable = version.is_some() && self.get(id).is_some_and(|inst| inst.channel.is_none());
-        self.versions.insert(id.to_string(), version);
-        if mark_stable {
+    /// Marks an instance whose game has a version but no recorded channel: it can only be a
+    /// stable or manual install.
+    pub fn record_version(&mut self, id: &str, version: Option<&str>) -> Result<()> {
+        if version.is_some() && self.get(id).is_some_and(|inst| inst.channel.is_none()) {
             self.update(id, |inst| inst.channel = Some(BuildChannel::Stable))?;
         }
         Ok(())
     }
 }
 
-/// Creates a new instance folder (`OpenTaiko-<uuid>`) in the Hub folder and registers it
-/// with the guard. Then `Instances::add_created`.
-pub async fn create_instance_folder(guard: &Guard) -> Result<PathBuf> {
-    guard
-        .create_instance_dir(&format!("OpenTaiko-{}", uuid::Uuid::new_v4()))
-        .await
-}
-
 /// Points the instance's Config.ini at the shared library, creating the library first.
 /// `include_local` keeps the instance's own Songs folder too (the 0.6.0 series keeps its
 /// Favorite, Recent and Search boxes there; an unreadable version keeps it as well).
 pub async fn link_global_songs(guard: &Guard, instance_dir: &Path, include_local: bool) -> Result<String> {
-    let songs = guard
-        .paths()
-        .global_songs()
-        .ok_or("The Hub folder could not be resolved")?;
-    tokio::fs::create_dir_all(&songs)
-        .await
-        .map_err(|e| format!("Could not create {}: {e}", songs.display()))?;
+    crate::library::ensure_global_songs(guard).await?;
     crate::configini::ensure_config_tjapath(guard, instance_dir, include_local).await
 }
 
@@ -326,14 +292,9 @@ pub fn keeps_local_songs(version: Option<&str>) -> bool {
     version.is_none_or(|v| hub_model::versions::is_version_in_series(v, 0, 6, 0))
 }
 
-/// Now as `2026-01-31T12:34:56.000Z`, as the old Hub stamped instances.
+/// Now as `2026-01-31T12:34:56.000Z`.
 pub fn now_iso() -> String {
-    let now = std::time::SystemTime::now();
-    let millis = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_millis());
-    let (date, time) = crate::logging::utc_parts(now);
-    format!("{date}T{time}.{millis:03}Z")
+    jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
 #[cfg(test)]
@@ -431,7 +392,6 @@ mod tests {
         assert!(keeps_local_songs(Some("0.6.0.83")));
         assert!(!keeps_local_songs(Some("0.6.1.0")));
         assert!(!keeps_local_songs(Some("0.7.0.1")));
-        assert!(now_iso().ends_with('Z'));
     }
 
     #[test]
@@ -544,9 +504,8 @@ mod tests {
             instances.rename(&attached.id, " Renamed ").unwrap().unwrap().name,
             "Renamed"
         );
-        instances.record_version(&attached.id, Some("0.6.0.1".into())).unwrap();
+        instances.record_version(&attached.id, Some("0.6.0.1")).unwrap();
         assert_eq!(instances.get(&attached.id).unwrap().channel, Some(BuildChannel::Stable));
-        assert_eq!(instances.version(&attached.id), Some(Some("0.6.0.1")));
 
         instances.detach(&attached.id).unwrap();
         assert_eq!(instances.active_id(), Some(first.id.as_str()));

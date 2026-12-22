@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use hub_model::hof::{
     compute_max_list_points, course_of_difficulty, difficulty_index, rank_entries, rank_of, rank_scores, HoFRanks,
-    ScoreRow, ENTRIES_SQL, HOF_DB_URL, SCORES_SQL,
+    ENTRIES_SQL, HOF_DB_URL, SCORES_SQL,
 };
 use hub_model::types::{Course, HoFScore};
 use rusqlite::types::Value as SqlValue;
@@ -14,7 +14,8 @@ use serde_json::Value;
 
 use super::saves::{js_number, js_string, json_of, open_bytes, sql_error, text_or_empty};
 use crate::download::fetch_cached;
-use crate::{Error, Result};
+use crate::library::blocking;
+use crate::Result;
 
 /// The score database, open, with every chart's global rank.
 pub struct HallOfFame {
@@ -89,12 +90,11 @@ impl HallOfFame {
             .map_err(sql_error)?;
         let mut rows = Vec::new();
         while let Some(row) = query.next().map_err(sql_error)? {
-            let v: Vec<Value> = (0..9)
+            let v: Vec<Value> = (0..8)
                 .map(|i| row.get_ref(i).map(json_of))
                 .collect::<rusqlite::Result<_>>()
                 .map_err(sql_error)?;
-            let link = |value: &Value| (!value.is_null()).then(|| js_string(value));
-            rows.push(ScoreRow {
+            rows.push(HoFScore {
                 player: text_or_empty(&v[0]),
                 status: text_or_empty(&v[1]),
                 score: whole(&v[2]),
@@ -102,8 +102,9 @@ impl HallOfFame {
                 good_count: whole(&v[4]),
                 ok_count: whole(&v[5]),
                 bad_count: whole(&v[6]),
-                video_link: link(&v[7]),
-                image_link: link(&v[8]),
+                video_link: (!v[7].is_null()).then(|| js_string(&v[7])),
+                list_points: 0,
+                rank: 0,
             });
         }
         let max_list_points = compute_max_list_points(i64::from(rank));
@@ -117,9 +118,7 @@ impl HallOfFame {
 /// Downloads hof.db3 (cached) and ranks every chart.
 pub async fn load_hall_of_fame(cache_dir: &Path) -> Result<HallOfFame> {
     let bytes = fetch_cached(cache_dir, HOF_DB_URL, false).await?;
-    tokio::task::spawn_blocking(move || HallOfFame::from_bytes(&bytes))
-        .await
-        .map_err(|e| Error::from(e.to_string()))?
+    blocking(move || HallOfFame::from_bytes(&bytes)).await
 }
 
 #[cfg(test)]

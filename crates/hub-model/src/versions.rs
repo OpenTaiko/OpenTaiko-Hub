@@ -46,26 +46,14 @@ pub fn is_version_in_series(version: &str, main: u64, major: u64, minor: u64) ->
     parse_version(version).is_some_and(|p| p[0] == main && p[1] == major && p[2] == minor)
 }
 
-fn full_version_prefix(v: &str) -> Option<&str> {
-    // exactly four digit parts, no surrounding text
-    let mut dots = 0;
-    for part in v.split('.') {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        dots += 1;
-    }
-    if dots != 4 {
-        return None;
-    }
-    let end = v.match_indices('.').nth(2)?.0;
-    Some(&v[..end])
+fn four_parts(v: &str) -> Option<ParsedVersion> {
+    parse_version(v).filter(|_| v.split('.').count() == 4)
 }
 
 /// Skins made for one version fit the other: both four-part, same first three numbers.
 pub fn is_skin_compatible(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a.and_then(full_version_prefix), b.and_then(full_version_prefix)) {
-        (Some(pa), Some(pb)) => pa == pb,
+    match (a.and_then(four_parts), b.and_then(four_parts)) {
+        (Some(a), Some(b)) => a[..3] == b[..3],
         _ => false,
     }
 }
@@ -82,17 +70,6 @@ pub enum SkinFit {
     Fits,
     UpdateGame,
     Incompatible,
-}
-
-impl SkinFit {
-    /// Name used by the old frontend ("fits", "update_game", "incompatible").
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SkinFit::Fits => "fits",
-            SkinFit::UpdateGame => "update_game",
-            SkinFit::Incompatible => "incompatible",
-        }
-    }
 }
 
 /// Before 0.7.0.0 the first three numbers must match; from then on a skin version the

@@ -118,7 +118,6 @@ enum Command {
     Play(u64),
     Pause(u64),
     Seek(u64, Duration),
-    Volume(f32),
     Stop(u64),
     /// the stream of sink `sink` died
     DeviceLost {
@@ -169,7 +168,6 @@ pub fn audio() -> &'static Audio {
 }
 
 impl Audio {
-    /// A new track id; each load takes one.
     pub fn new_track(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
@@ -194,11 +192,6 @@ impl Audio {
 
     pub fn seek(&self, track: u64, position: Duration) {
         self.send(Command::Seek(track, position));
-    }
-
-    /// Volume for every track, 1.0 as recorded.
-    pub fn set_volume(&self, volume: f32) {
-        self.send(Command::Volume(volume.max(0.)));
     }
 
     /// Stops `track` when it still holds the player.
@@ -232,7 +225,6 @@ struct Engine {
     resume: Duration,
     /// when the player was first seen paused
     paused_at: Option<Instant>,
-    volume: f32,
     shared: Arc<Mutex<Shared>>,
     tx: mpsc::Sender<Command>,
 }
@@ -247,7 +239,6 @@ impl Engine {
             track: 0,
             resume: Duration::ZERO,
             paused_at: None,
-            volume: 1.,
             shared,
             tx,
         }
@@ -325,12 +316,6 @@ impl Engine {
                 }
                 None => {}
             },
-            Command::Volume(volume) => {
-                self.volume = volume;
-                if let Some(player) = &self.player {
-                    player.set_volume(volume);
-                }
-            }
             Command::Stop(track) if track == self.track => {
                 self.player = None;
                 self.sink = None;
@@ -406,7 +391,6 @@ impl Engine {
         };
         let player = Player::connect_new(sink.mixer());
         self.sink = Some(sink);
-        player.set_volume(self.volume);
         if paused {
             player.pause();
         }

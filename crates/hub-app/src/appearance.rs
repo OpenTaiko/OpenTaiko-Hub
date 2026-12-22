@@ -1,13 +1,10 @@
-//! Saved theme, mode and language (old `appearance.ts`, `settings.ts`).
+//! Saved theme, mode and language.
 
 use gpui_kit::App;
 use hub_core::HubSettings;
 use hub_model::themes::DEFAULT_THEME;
 
 use crate::{i18n, theme};
-
-/// Dark unless `light` is saved.
-pub const DEFAULT_DARK: bool = true;
 
 /// A saved theme id under its current name; none saved gives the default.
 // two presets were renamed since Hub 0.2
@@ -20,13 +17,9 @@ pub fn normalize_theme_name(name: Option<&str>) -> &str {
     }
 }
 
-/// True for the dark mode.
+/// Dark unless `light` is saved.
 pub fn is_dark(mode: Option<&str>) -> bool {
-    match mode {
-        Some("light") => false,
-        Some(_) => true,
-        None => DEFAULT_DARK,
-    }
+    mode != Some("light")
 }
 
 /// The saved locale when it is known, else the system's.

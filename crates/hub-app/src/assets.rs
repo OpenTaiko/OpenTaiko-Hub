@@ -42,29 +42,32 @@ gpui_kit::assets::icon_assets!(pub ExtraIcons, [
 
 // pictures by asset path; add a line per file under assets/images
 const IMAGES: &[(&str, &[u8])] = &[
-    ("images/arrow.png", include_bytes!("../assets/images/arrow.png")),
-    ("images/optk.png", include_bytes!("../assets/images/optk.png")),
-    ("images/optkkun.png", include_bytes!("../assets/images/optkkun.png")),
-    ("images/peepo.png", include_bytes!("../assets/images/peepo.png")),
+    ("images/arrow.webp", include_bytes!("../assets/images/arrow.webp")),
+    ("images/optk.webp", include_bytes!("../assets/images/optk.webp")),
+    ("images/optkkun.webp", include_bytes!("../assets/images/optkkun.webp")),
+    ("images/peepo.webp", include_bytes!("../assets/images/peepo.webp")),
     (
-        "images/peepoPreview.png",
-        include_bytes!("../assets/images/peepoPreview.png"),
-    ),
-    ("images/peepoSDL3.png", include_bytes!("../assets/images/peepoSDL3.png")),
-    (
-        "images/peepoSamyuu.png",
-        include_bytes!("../assets/images/peepoSamyuu.png"),
+        "images/peepoPreview.webp",
+        include_bytes!("../assets/images/peepoPreview.webp"),
     ),
     (
-        "images/songsubmission.png",
-        include_bytes!("../assets/images/songsubmission.png"),
+        "images/peepoSDL3.webp",
+        include_bytes!("../assets/images/peepoSDL3.webp"),
     ),
     (
-        "images/songsuggestion.png",
-        include_bytes!("../assets/images/songsuggestion.png"),
+        "images/peepoSamyuu.webp",
+        include_bytes!("../assets/images/peepoSamyuu.webp"),
     ),
-    ("images/subedit.png", include_bytes!("../assets/images/subedit.png")),
-    ("images/tjatools.png", include_bytes!("../assets/images/tjatools.png")),
+    (
+        "images/songsubmission.webp",
+        include_bytes!("../assets/images/songsubmission.webp"),
+    ),
+    (
+        "images/songsuggestion.webp",
+        include_bytes!("../assets/images/songsuggestion.webp"),
+    ),
+    ("images/subedit.webp", include_bytes!("../assets/images/subedit.webp")),
+    ("images/tjatools.webp", include_bytes!("../assets/images/tjatools.webp")),
 ];
 
 /// Extra icons and pictures with a fallback to `gpui_kit::assets::Assets`.
@@ -101,29 +104,6 @@ impl AssetSource for AppAssets {
 mod tests {
     use super::*;
     use gpui_kit::assets::IconName;
-
-    #[test]
-    fn rail_icons_resolve() {
-        for icon in [
-            IconName::House,
-            IconName::Music,
-            IconName::Wrench,
-            IconName::CircleQuestionMark,
-            IconName::FileText,
-            IconName::Globe,
-            IconName::Settings,
-            IconName::Github,
-            IconName::Palette,
-            IconName::User,
-            IconName::Contrast,
-            IconName::Book,
-            IconName::Save,
-            IconName::LoaderCircle,
-        ] {
-            let path = icon.path();
-            assert!(AppAssets.load(&path).unwrap().is_some(), "{path}");
-        }
-    }
 
     /// Every icon name written under src/.
     fn icons_in_sources(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {

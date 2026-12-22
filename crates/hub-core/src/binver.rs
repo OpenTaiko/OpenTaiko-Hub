@@ -2,6 +2,11 @@
 use pelite::pe32::Pe as Pe32;
 use pelite::pe64::Pe as Pe64;
 use pelite::FileMap;
+use std::path::Path;
+
+use crate::guard::Guard;
+use crate::library::blocking;
+use crate::{Error, Result};
 
 const GAME_DLL_NAME: &str = "OpenTaiko.dll";
 
@@ -63,7 +68,7 @@ fn scan_embedded_pe_version(data: &[u8], want_filename: &str) -> Option<String> 
     None
 }
 
-fn version_from_file(path: &std::path::Path) -> Option<String> {
+fn version_from_file(path: &Path) -> Option<String> {
     let map = FileMap::open(path).ok()?;
     let data = map.as_ref();
     // windows apphost: its own version resource
@@ -76,30 +81,20 @@ fn version_from_file(path: &std::path::Path) -> Option<String> {
 
 /// The version of the game in `instance_dir`, read from its binary. `None` when no build
 /// is there or none can be read.
-pub async fn get_game_version(
-    guard: &crate::guard::Guard,
-    instance_dir: &std::path::Path,
-) -> crate::Result<Option<String>> {
+async fn get_game_version(guard: &Guard, instance_dir: &Path) -> Result<Option<String>> {
     let dir = guard.checked(instance_dir)?;
-    Ok(tokio::task::spawn_blocking(move || {
-        for candidate in ["OpenTaiko.exe", "OpenTaiko.dll", "OpenTaiko"] {
-            let path = dir.join(candidate);
-            if !path.is_file() {
-                continue;
-            }
-            if let Some(version) = version_from_file(&path) {
-                return Some(version);
-            }
-        }
-        None
-    })
-    .await
-    .map_err(|e| format!("Task failed: {e}"))?)
+    let found = move || {
+        ["OpenTaiko.exe", "OpenTaiko.dll", "OpenTaiko"]
+            .iter()
+            .map(|name| dir.join(name))
+            .filter(|path| path.is_file())
+            .find_map(|path| version_from_file(&path))
+    };
+    blocking(move || Ok::<_, Error>(found())).await
 }
 
-/// The instance's version as the old Hub read it: from the game binary, else from the
-/// version.json that Hub versions before 0.2 wrote.
-pub async fn read_instance_version(guard: &crate::guard::Guard, instance_dir: &std::path::Path) -> Option<String> {
+/// The instance's version: from the game binary, else from version.json.
+pub async fn read_instance_version(guard: &Guard, instance_dir: &Path) -> Option<String> {
     match get_game_version(guard, instance_dir).await {
         Ok(Some(version)) => return Some(version),
         Ok(None) => {}
@@ -115,18 +110,14 @@ pub async fn read_instance_version(guard: &crate::guard::Guard, instance_dir: &s
 mod tests {
     use super::*;
 
-    // Needs a real game binary, which the repository does not ship. Run with
-    //   OTK_TEST_GAME_BINARY=<path to OpenTaiko(.exe)> OTK_TEST_GAME_VERSION=<expected>
-    //   cargo test -- --ignored
-    // Worth doing with a Linux single-file release (ELF apphost with an embedded
-    // OpenTaiko.dll, read through the bundle scan) and with a Windows build (read from
-    // its version resource), since the two are read differently.
+    //   OTK_TEST_GAME_BINARY=<path> OTK_TEST_GAME_VERSION=<expected> cargo test -- --ignored
+    // worth both a Linux single-file release and a Windows build: they are read differently
     #[test]
     #[ignore = "needs OTK_TEST_GAME_BINARY and OTK_TEST_GAME_VERSION"]
     fn reads_the_version_of_a_real_game_binary() {
         let path = std::env::var_os("OTK_TEST_GAME_BINARY").expect("OTK_TEST_GAME_BINARY is not set");
         let expected = std::env::var("OTK_TEST_GAME_VERSION").expect("OTK_TEST_GAME_VERSION is not set");
-        let version = version_from_file(std::path::Path::new(&path));
+        let version = version_from_file(Path::new(&path));
         assert_eq!(version.as_deref(), Some(expected.as_str()));
     }
 }

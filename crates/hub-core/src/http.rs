@@ -12,7 +12,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// User agent of every request.
-pub const USER_AGENT: &str = concat!("OpenTaiko-Hub/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("OpenTaiko-Hub/", env!("CARGO_PKG_VERSION"));
 
 /// One client for every request, so connections are reused instead of a new TLS
 /// handshake per file.
@@ -70,66 +70,32 @@ pub async fn get_bytes(url: &str) -> Result<Vec<u8>> {
     Ok(body.to_vec())
 }
 
-/// Hosts [`exists`] may ask.
-const PROBE_HOSTS: [&str; 1] = ["opentaiko.neocities.org"];
-
-/// Whether `url` (on opentaiko.neocities.org) answers a HEAD request with success.
+/// Whether `url` answers a HEAD request with success.
 pub async fn exists(url: &str) -> Result<bool> {
-    let parsed = parse_url(url, &PROBE_HOSTS)?;
     let response = client()?
-        .head(parsed)
+        .head(url)
         .send()
         .await
         .map_err(|e| Error::from(format!("Request to {url} failed: {e}")))?;
     Ok(response.status().is_success())
 }
 
-/// `get_bytes`, as UTF-8 text (invalid bytes replaced).
-pub async fn get_text(url: &str) -> Result<String> {
-    Ok(String::from_utf8_lossy(&get_bytes(url).await?).into_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_the_read_hosts_are_asked() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+    #[tokio::test]
+    async fn only_the_read_hosts_are_asked() {
         for url in [
             "https://example.com/x.json",
             "http://api.github.com/repos/x/y",
             "file:///etc/passwd",
         ] {
-            let refused = runtime.block_on(get_bytes(url)).unwrap_err();
+            let refused = get_bytes(url).await.unwrap_err().to_string();
             assert!(
-                refused.to_string().starts_with("Refusing") || refused.to_string().starts_with("Invalid"),
+                refused.starts_with("Refusing") || refused.starts_with("Invalid"),
                 "{refused}"
             );
         }
-    }
-
-    #[test]
-    fn only_the_secret_site_is_probed() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        for url in [
-            "https://api.github.com/x",
-            "http://opentaiko.neocities.org/a.zip",
-            "https://example.com/a.zip",
-        ] {
-            let refused = runtime.block_on(exists(url)).unwrap_err();
-            assert!(refused.to_string().starts_with("Refusing"), "{refused}");
-        }
-    }
-
-    #[test]
-    fn the_user_agent_names_the_hub_and_its_version() {
-        assert_eq!(USER_AGENT, format!("OpenTaiko-Hub/{}", crate::paths::VERSION));
     }
 }

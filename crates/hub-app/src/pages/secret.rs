@@ -4,7 +4,7 @@ use std::{future::Future, pin::Pin, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window,
     component::{
         input::{Input, InputEvent, InputState},
         v_flex,
@@ -12,7 +12,7 @@ use gpui_kit::{
     div, px,
 };
 
-use crate::{browser::open_url_logged, runtime, theme::rgb};
+use crate::{browser::open_url_logged, components::pressable, runtime, theme::rgb};
 
 const SITE: &str = "https://opentaiko.neocities.org/";
 /// How long the box stays coloured after a try.
@@ -68,7 +68,6 @@ async fn site_has(url: String) -> Option<bool> {
         .ok()
 }
 
-/// Secrets tab.
 pub struct SecretPage {
     input: Entity<InputState>,
     flash: Flash,
@@ -105,10 +104,6 @@ impl SecretPage {
             reset: None,
             _subscription: subscription,
         }
-    }
-
-    pub fn flash(&self) -> Flash {
-        self.flash
     }
 
     /// Looks for the typed code; opens the file when the site has it.
@@ -170,10 +165,8 @@ impl Render for SecretPage {
             .text_color(rgb(0x000000))
             .text_size(px(21.333))
             .font_weight(FontWeight::NORMAL)
-            .cursor_pointer()
-            .child("???")
-            .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
-            .test_support();
+            .child("???");
+        let button = pressable(button, cx.listener(|this, _, _, cx| this.submit(cx)), cx).test_support();
         div()
             .id("page-secret")
             .flex()
@@ -196,6 +189,7 @@ impl Render for SecretPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{frame, wait_until};
     use gpui_kit as gpui;
     use gpui_kit::{TestAppContext, WindowHandle, component::Root, test::TestWindowExt as _};
     use std::cell::RefCell;
@@ -227,15 +221,7 @@ mod tests {
     }
 
     fn wait_for_flash(cx: &mut TestAppContext, page: &Entity<SecretPage>) {
-        cx.executor().allow_parking();
-        for _ in 0..400 {
-            cx.run_until_parked();
-            if page.read_with(cx, |page, _| page.flash() != Flash::None) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("the check did not finish");
+        wait_until(cx, |cx| page.read_with(cx, |page, _| page.flash != Flash::None));
     }
 
     #[test]
@@ -255,24 +241,22 @@ mod tests {
     #[gpui::test]
     fn a_found_code_opens_its_file_and_turns_the_box_green(cx: &mut TestAppContext) {
         let (handle, page, opened) = open(cx, Some(true));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
+        frame(cx, handle, |window, _| {
             assert!(window.find("page-secret").visible());
             assert!(window.find("secret-field").visible());
-        })
-        .unwrap();
+        });
         type_code(cx, handle, &page, "hello");
         cx.update_window(handle.into(), |_, window, cx| window.click("secret-button", cx))
             .unwrap();
         wait_for_flash(cx, &page);
-        assert_eq!(page.read_with(cx, |page, _| page.flash()), Flash::Found);
+        assert_eq!(page.read_with(cx, |page, _| page.flash), Flash::Found);
         assert_eq!(
             opened.borrow().as_slice(),
             ["https://opentaiko.neocities.org/aGVsbG8.zip"]
         );
         cx.executor().advance_clock(FLASH + Duration::from_millis(1));
         cx.run_until_parked();
-        assert_eq!(page.read_with(cx, |page, _| page.flash()), Flash::None);
+        assert_eq!(page.read_with(cx, |page, _| page.flash), Flash::None);
     }
 
     #[gpui::test]
@@ -281,7 +265,7 @@ mod tests {
         type_code(cx, handle, &page, "nothing");
         page.update(cx, |page, cx| page.submit(cx));
         wait_for_flash(cx, &page);
-        assert_eq!(page.read_with(cx, |page, _| page.flash()), Flash::Missing);
+        assert_eq!(page.read_with(cx, |page, _| page.flash), Flash::Missing);
         assert!(opened.borrow().is_empty());
     }
 
@@ -293,7 +277,7 @@ mod tests {
         let check = page.update(cx, |page, _| page.check.take()).unwrap();
         crate::test_support::await_in(cx, check);
         cx.run_until_parked();
-        assert_eq!(page.read_with(cx, |page, _| page.flash()), Flash::None);
+        assert_eq!(page.read_with(cx, |page, _| page.flash), Flash::None);
         assert!(page.read_with(cx, |page, _| page.reset.is_none()));
         assert!(opened.borrow().is_empty());
     }
@@ -303,7 +287,7 @@ mod tests {
         let (_, page, opened) = open(cx, Some(true));
         page.update(cx, |page, cx| page.submit(cx));
         cx.run_until_parked();
-        assert_eq!(page.read_with(cx, |page, _| page.flash()), Flash::None);
+        assert_eq!(page.read_with(cx, |page, _| page.flash), Flash::None);
         assert!(opened.borrow().is_empty());
     }
 }

@@ -1,15 +1,12 @@
 // installed asset versions: folders holding a marker config file
-use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-use crate::scan::decode_text;
+use hub_model::assets::LocalAsset;
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct AssetVersion {
-    pub rel_path: String,
-    pub version: String,
-}
+use crate::guard::Guard;
+use crate::library::blocking;
+use crate::scan::decode_text;
+use crate::{Error, Result};
 
 /// Mirrors the game/Hub convention: the first line whose key (left of '=') contains a
 /// word ending in "Version" provides the asset version.
@@ -30,7 +27,7 @@ fn extract_asset_version(content: &str) -> Option<String> {
     None
 }
 
-fn walk(dir: &Path, base: &Path, target: &str, out: &mut Vec<AssetVersion>) {
+fn walk(dir: &Path, base: &Path, target: &str, out: &mut Vec<LocalAsset>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return,
@@ -50,7 +47,7 @@ fn walk(dir: &Path, base: &Path, target: &str, out: &mut Vec<AssetVersion>) {
     }
 
     if has_target {
-        let rel_path = dir
+        let folder_name = dir
             .strip_prefix(base)
             .map(|r| r.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
@@ -58,7 +55,7 @@ fn walk(dir: &Path, base: &Path, target: &str, out: &mut Vec<AssetVersion>) {
             .ok()
             .and_then(|bytes| extract_asset_version(&decode_text(&bytes)))
             .unwrap_or_else(|| "Unknown".to_string());
-        out.push(AssetVersion { rel_path, version });
+        out.push(LocalAsset { folder_name, version });
     }
 
     for sub in subdirs {
@@ -67,23 +64,17 @@ fn walk(dir: &Path, base: &Path, target: &str, out: &mut Vec<AssetVersion>) {
 }
 
 /// Every folder under `base_dir` holding `target_file` (a skin's SkinConfig.ini, say),
-/// with the version that file names.
-pub async fn scan_asset_versions(
-    guard: &crate::guard::Guard,
-    base_dir: &Path,
-    target_file: &str,
-) -> crate::Result<Vec<AssetVersion>> {
+/// "/" separated, with the version that file names.
+pub async fn scan_asset_versions(guard: &Guard, base_dir: &Path, target_file: &'static str) -> Result<Vec<LocalAsset>> {
     let base = guard.checked(base_dir)?;
-    let target_file = target_file.to_string();
-    Ok(tokio::task::spawn_blocking(move || {
+    blocking(move || {
         let mut out = Vec::new();
         if base.is_dir() {
-            walk(&base, &base, &target_file, &mut out);
+            walk(&base, &base, target_file, &mut out);
         }
-        out
+        Ok::<_, Error>(out)
     })
     .await
-    .map_err(|e| format!("Task failed: {e}"))?)
 }
 
 #[cfg(test)]
@@ -117,7 +108,10 @@ mod tests {
 
         let mut out = Vec::new();
         walk(base, base, "SkinConfig.ini", &mut out);
-        let mut paths: Vec<_> = out.iter().map(|a| (a.rel_path.as_str(), a.version.as_str())).collect();
+        let mut paths: Vec<_> = out
+            .iter()
+            .map(|a| (a.folder_name.as_str(), a.version.as_str()))
+            .collect();
         paths.sort();
         assert_eq!(paths, vec![("Group/SkinB", "2.0.0.0"), ("SkinA", "1.0.0.0")]);
     }

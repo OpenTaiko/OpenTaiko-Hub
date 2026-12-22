@@ -7,35 +7,16 @@ use gpui_kit::{
 use hub_core::services::assets::{AssetState, RowButton, RowStatus};
 
 use crate::{
-    components::{ButtonKind, hub_button, progress_bar},
+    components::{ButtonKind, icon_button, progress_bar},
     i18n::t,
 };
 
 /// Element id `asset-{part}-{key}`.
-fn part_id(part: &str, key: &str) -> ElementId {
+pub fn part_id(part: &str, key: &str) -> ElementId {
     SharedString::from(format!("asset-{part}-{key}")).into()
 }
 
-/// Label, colour and icon of a row button.
-fn button_look(button: RowButton) -> (&'static str, ButtonKind, IconName) {
-    match button {
-        RowButton::Download => ("asset_cell.button.download", ButtonKind::Green, IconName::Download),
-        RowButton::Update => ("asset_cell.button.update", ButtonKind::Green, IconName::RefreshCw),
-        RowButton::Redownload => ("asset_cell.button.redownload", ButtonKind::Gray, IconName::Download),
-    }
-}
-
-/// Id part of a row button: `download`, `update` or `redownload`.
-pub fn button_part(button: RowButton) -> &'static str {
-    match button {
-        RowButton::Download => "download",
-        RowButton::Update => "update",
-        RowButton::Redownload => "redownload",
-    }
-}
-
-/// Installed version (or scanning / not downloaded), then the button or the install's
-/// progress (percent). `key` makes the element ids unique per row.
+/// Installed version, then the row's button or its install percent; `key` is unique per row.
 pub fn asset_status_cell(
     key: &str,
     status: &RowStatus,
@@ -57,17 +38,31 @@ pub fn asset_status_cell(
     }
     match (progress, status.button) {
         (Some(percent), _) => cell
-            .child(progress_bar(part_id("progress", key), Some(percent as f32), 100., cx))
+            .child(progress_bar(part_id("progress", key), Some(percent as f32), cx))
             .into_any_element(),
         (None, Some(button)) => {
-            let (label, kind, icon) = button_look(button);
-            cell.child(
-                hub_button(part_id(button_part(button), key), kind, cx)
-                    .icon(icon)
-                    .label(t(label))
-                    .on_click(on_click),
-            )
-            .into_any_element()
+            let (part, kind, icon, label) = match button {
+                RowButton::Download => (
+                    "download",
+                    ButtonKind::Green,
+                    IconName::Download,
+                    "asset_cell.button.download",
+                ),
+                RowButton::Update => (
+                    "update",
+                    ButtonKind::Green,
+                    IconName::RefreshCw,
+                    "asset_cell.button.update",
+                ),
+                RowButton::Redownload => (
+                    "redownload",
+                    ButtonKind::Gray,
+                    IconName::Download,
+                    "asset_cell.button.redownload",
+                ),
+            };
+            cell.child(icon_button(part_id(part, key), kind, icon, label, cx).on_click(on_click))
+                .into_any_element()
         }
         (None, None) => cell.into_any_element(),
     }

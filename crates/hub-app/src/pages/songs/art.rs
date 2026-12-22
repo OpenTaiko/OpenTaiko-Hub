@@ -26,7 +26,6 @@ pub struct ArtCache {
 }
 
 impl ArtCache {
-    /// The picture when it arrived.
     pub fn get(&self, url: &str) -> Option<Arc<Image>> {
         match self.items.get(url) {
             Some(ArtState::Ready(image)) => {
@@ -129,12 +128,11 @@ fn repo_file(path: &str) -> String {
     raw_url(&SOUNDTRACK_REPO, &encoded.join("/"))
 }
 
-/// Box art of a genre folder in the repository (`GenreArtUrl`).
+/// Box art of a genre folder in the repository.
 pub fn genre_art_url(rel_path: &str) -> Option<String> {
     (!rel_path.is_empty()).then(|| repo_file(&format!("{rel_path}/default.png")))
 }
 
-/// A catalog song's jacket (`JacketUrl`).
 pub fn jacket_url(jacket_path: Option<&str>) -> Option<String> {
     jacket_path
         .filter(|p| !p.is_empty())
@@ -149,7 +147,7 @@ pub(super) mod tests {
 
     /// A real picture; `seed` makes its bytes, and so its asset, distinct.
     pub(in crate::pages::songs) fn picture(seed: u8) -> Vec<u8> {
-        let mut bytes = include_bytes!("../../../assets/images/arrow.png").to_vec();
+        let mut bytes = include_bytes!("../../../assets/images/arrow.webp").to_vec();
         bytes.push(seed);
         bytes
     }

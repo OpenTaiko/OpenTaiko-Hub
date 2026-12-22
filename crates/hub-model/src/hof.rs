@@ -11,7 +11,7 @@ pub const ENTRIES_SQL: &str =
     "SELECT uniqueId, difficulty, internalDifficultyIndex FROM entries ORDER BY internalDifficultyIndex DESC";
 
 /// Scores of one chart; bind entryId and difficulty ([`difficulty_index`]).
-pub const SCORES_SQL: &str = "SELECT player, status, score, grade, goodCount, okCount, badCount, videoLink, imageLink \
+pub const SCORES_SQL: &str = "SELECT player, status, score, grade, goodCount, okCount, badCount, videoLink \
      FROM scores WHERE entryId = ? AND difficulty = ?";
 
 /// Course of a difficulty index used by the database and the website.
@@ -97,51 +97,23 @@ pub fn score_to_list_points_ratio(play: PlayCounts) -> f64 {
     }
 }
 
-/// A score row as read from the database.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScoreRow {
-    pub player: String,
-    pub status: String,
-    pub score: i64,
-    pub grade: String,
-    pub good_count: i64,
-    pub ok_count: i64,
-    pub bad_count: i64,
-    pub video_link: Option<String>,
-    pub image_link: Option<String>,
-}
-
-/// Ranks scores by list points, then score, as the website does.
-pub fn rank_scores(rows: Vec<ScoreRow>, max_list_points: i64) -> Vec<HoFScore> {
-    let mut scored: Vec<HoFScore> = rows
-        .into_iter()
-        .map(|row| {
-            let ratio = score_to_list_points_ratio(PlayCounts {
-                status: &row.status,
-                good: row.good_count,
-                ok: row.ok_count,
-                bad: row.bad_count,
-            });
-            HoFScore {
-                list_points: (max_list_points as f64 * ratio + 0.5).floor() as i64,
-                player: row.player,
-                status: row.status,
-                score: row.score,
-                grade: row.grade,
-                good_count: row.good_count,
-                ok_count: row.ok_count,
-                bad_count: row.bad_count,
-                video_link: row.video_link,
-                image_link: row.image_link,
-                rank: 0,
-            }
-        })
-        .collect();
-    scored.sort_by(|a, b| b.list_points.cmp(&a.list_points).then(b.score.cmp(&a.score)));
-    for (i, s) in scored.iter_mut().enumerate() {
+/// Fills in the list points and ranks of one chart's scores, by list points, then score, as
+/// the website does.
+pub fn rank_scores(mut scores: Vec<HoFScore>, max_list_points: i64) -> Vec<HoFScore> {
+    for s in &mut scores {
+        let ratio = score_to_list_points_ratio(PlayCounts {
+            status: &s.status,
+            good: s.good_count,
+            ok: s.ok_count,
+            bad: s.bad_count,
+        });
+        s.list_points = (max_list_points as f64 * ratio + 0.5).floor() as i64;
+    }
+    scores.sort_by(|a, b| b.list_points.cmp(&a.list_points).then(b.score.cmp(&a.score)));
+    for (i, s) in scores.iter_mut().enumerate() {
         s.rank = i as u32 + 1;
     }
-    scored
+    scores
 }
 
 #[cfg(test)]
@@ -193,8 +165,8 @@ mod tests {
         assert!(ratio("Clear", 499, 0, 1) < ratio("Clear", 499, 1, 0));
     }
 
-    fn row(player: &str, status: &str, score: i64, good: i64, ok: i64) -> ScoreRow {
-        ScoreRow {
+    fn row(player: &str, status: &str, score: i64, good: i64, ok: i64) -> HoFScore {
+        HoFScore {
             player: player.into(),
             status: status.into(),
             score,
@@ -203,7 +175,8 @@ mod tests {
             ok_count: ok,
             bad_count: 0,
             video_link: None,
-            image_link: None,
+            list_points: 0,
+            rank: 0,
         }
     }
 

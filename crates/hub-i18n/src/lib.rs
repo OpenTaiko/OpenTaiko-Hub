@@ -32,41 +32,17 @@ impl From<&String> for Arg {
     }
 }
 
-impl From<i64> for Arg {
-    fn from(n: i64) -> Self {
-        Arg::Num(n as f64)
-    }
+macro_rules! number_args {
+    ($($number:ty)*) => {
+        $(impl From<$number> for Arg {
+            fn from(n: $number) -> Self {
+                Arg::Num(n as f64)
+            }
+        })*
+    };
 }
 
-impl From<i32> for Arg {
-    fn from(n: i32) -> Self {
-        Arg::Num(n as f64)
-    }
-}
-
-impl From<u32> for Arg {
-    fn from(n: u32) -> Self {
-        Arg::Num(n as f64)
-    }
-}
-
-impl From<usize> for Arg {
-    fn from(n: usize) -> Self {
-        Arg::Num(n as f64)
-    }
-}
-
-impl From<u64> for Arg {
-    fn from(n: u64) -> Self {
-        Arg::Num(n as f64)
-    }
-}
-
-impl From<f64> for Arg {
-    fn from(n: f64) -> Self {
-        Arg::Num(n)
-    }
-}
+number_args!(i32 i64 u32 u64 usize f64);
 
 /// A locale the Hub ships.
 #[derive(Clone, Copy, Debug)]
@@ -77,90 +53,41 @@ pub struct LocaleInfo {
     pub native_name: &'static str,
 }
 
-struct Locale {
-    info: LocaleInfo,
-    messages: HashMap<String, String>,
+/// Message texts by dotted key.
+type Messages = HashMap<String, String>;
+
+macro_rules! locale {
+    ($code:literal, $native_name:literal) => {
+        (
+            LocaleInfo {
+                code: $code,
+                native_name: $native_name,
+            },
+            include_str!(concat!("../../../locales/", $code, ".json")),
+        )
+    };
 }
 
-// register order of the old frontend, `en` first
+// order of the language picker, `en` first
 const SOURCES: [(LocaleInfo, &str); 10] = [
-    (
-        LocaleInfo {
-            code: "en",
-            native_name: "English",
-        },
-        include_str!("../../../locales/en.json"),
-    ),
-    (
-        LocaleInfo {
-            code: "ja",
-            native_name: "日本語",
-        },
-        include_str!("../../../locales/ja.json"),
-    ),
-    (
-        LocaleInfo {
-            code: "zh-Hans",
-            native_name: "简体中文",
-        },
-        include_str!("../../../locales/zh-Hans.json"),
-    ),
-    (
-        LocaleInfo {
-            code: "zh-Hant",
-            native_name: "繁體中文",
-        },
-        include_str!("../../../locales/zh-Hant.json"),
-    ),
-    (
-        LocaleInfo {
-            code: "fr",
-            native_name: "Français",
-        },
-        include_str!("../../../locales/fr.json"),
-    ),
-    (
-        LocaleInfo {
-            code: "es",
-            native_name: "Español",
-        },
-        include_str!("../../../locales/es.json"),
-    ),
-    (
-        LocaleInfo {
-            code: "de",
-            native_name: "Deutsch",
-        },
-        include_str!("../../../locales/de.json"),
-    ),
-    (
-        LocaleInfo {
-            code: "nl",
-            native_name: "Nederlands",
-        },
-        include_str!("../../../locales/nl.json"),
-    ),
-    (
-        LocaleInfo {
-            code: "ko",
-            native_name: "한국어",
-        },
-        include_str!("../../../locales/ko.json"),
-    ),
-    (
-        LocaleInfo {
-            code: "ru",
-            native_name: "Русский",
-        },
-        include_str!("../../../locales/ru.json"),
-    ),
+    locale!("en", "English"),
+    locale!("ja", "日本語"),
+    locale!("zh-Hans", "简体中文"),
+    locale!("zh-Hant", "繁體中文"),
+    locale!("fr", "Français"),
+    locale!("es", "Español"),
+    locale!("de", "Deutsch"),
+    locale!("nl", "Nederlands"),
+    locale!("ko", "한국어"),
+    locale!("ru", "Русский"),
 ];
 
-static LOADED: OnceLock<Vec<Locale>> = OnceLock::new();
+// parsed on first use: the current locale, `en` for a missing key
+static LOADED: [OnceLock<Messages>; SOURCES.len()] = [const { OnceLock::new() }; SOURCES.len()];
 static INFOS: OnceLock<Vec<LocaleInfo>> = OnceLock::new();
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 
-fn flatten(value: &serde_json::Value, prefix: &str, out: &mut HashMap<String, String>) {
+fn flatten(value: &serde_json::Value, prefix: &str, out: &mut Messages) {
     match value {
         serde_json::Value::String(s) => {
             out.insert(prefix.to_string(), s.clone());
@@ -179,18 +106,14 @@ fn flatten(value: &serde_json::Value, prefix: &str, out: &mut HashMap<String, St
     }
 }
 
-fn loaded() -> &'static [Locale] {
-    LOADED.get_or_init(|| {
-        SOURCES
-            .iter()
-            .map(|(info, text)| {
-                let value: serde_json::Value =
-                    serde_json::from_str(text).unwrap_or_else(|e| panic!("locale {}: {e}", info.code));
-                let mut messages = HashMap::new();
-                flatten(&value, "", &mut messages);
-                Locale { info: *info, messages }
-            })
-            .collect()
+fn messages(ix: usize) -> &'static Messages {
+    LOADED[ix].get_or_init(|| {
+        let (info, text) = &SOURCES[ix];
+        let value: serde_json::Value =
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("locale {}: {e}", info.code));
+        let mut messages = Messages::new();
+        flatten(&value, "", &mut messages);
+        messages
     })
 }
 
@@ -259,13 +182,9 @@ pub fn locale() -> &'static str {
 }
 
 fn lookup(key: &str) -> Option<(&'static str, &'static str)> {
-    let all = loaded();
-    let cur = &all[CURRENT.load(Ordering::Relaxed)];
-    if let Some(m) = cur.messages.get(key) {
-        return Some((cur.info.code, m));
-    }
-    let en = &all[0];
-    en.messages.get(key).map(|m| (en.info.code, m.as_str()))
+    [CURRENT.load(Ordering::Relaxed), 0]
+        .into_iter()
+        .find_map(|ix| Some((SOURCES[ix].0.code, messages(ix).get(key)?.as_str())))
 }
 
 /// True when `key` has a message in the current locale or in `en`.
@@ -277,8 +196,8 @@ fn format(key: &str, args: &[(&str, Arg)]) -> String {
     let Some((code, text)) = lookup(key) else {
         return key.to_string();
     };
-    // nothing to unescape or fill
-    if !text.contains(['{', '}', '\'']) {
+    // nothing to fill
+    if !text.contains('{') {
         return text.to_string();
     }
     match message::parse(text) {
@@ -292,7 +211,7 @@ pub fn t(key: &str) -> String {
     format(key, &[])
 }
 
-/// The message for `key` with `{name}` and ICU `plural` placeholders filled.
+/// The message for `key` with `{name}` and `plural` placeholders filled.
 pub fn t_args(key: &str, args: &[(&str, Arg)]) -> String {
     format(key, args)
 }
@@ -310,8 +229,8 @@ mod tests {
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn messages(code: &str) -> &'static HashMap<String, String> {
-        &loaded()[index_of(code).unwrap()].messages
+    fn messages(code: &str) -> &'static Messages {
+        super::messages(index_of(code).unwrap())
     }
 
     #[test]
@@ -375,6 +294,10 @@ mod tests {
         for l in locales() {
             let mut broken = Vec::new();
             for (key, text) in messages(l.code) {
+                // quoting is not supported: it would show
+                if text.contains("''") || text.contains("'{") {
+                    broken.push(format!("{key}: quoted text"));
+                }
                 let nodes = match message::parse(text) {
                     Ok(n) => n,
                     Err(e) => {

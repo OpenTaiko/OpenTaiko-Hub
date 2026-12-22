@@ -1,4 +1,4 @@
-// Launching the game, archives of a downloaded build, and opening folders and links.
+// launching the game, extracting archives, opening folders and links
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde::Serialize;
 use zip::ZipArchive;
 
 use crate::guard::Guard;
 use crate::jobs::Jobs;
+use crate::library::blocking;
 use crate::Result;
 
 /// Stderr kept from a launched game, enough to identify a missing library or a bad
@@ -25,8 +25,7 @@ const STDERR_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const GAME_BINARY: &str = "OpenTaiko";
 
 /// How a game the Hub started ended.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct GameExit {
     pub code: Option<i32>,
     /// Set when the process was killed by a signal (Unix), where `code` is absent.
@@ -53,9 +52,8 @@ impl RunningGames {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// True while a game the Hub started from `dir` runs. A game started some other way
-    /// is not known. The game keeps its save database open and writes it back when it
-    /// exits, which undid any change made meanwhile.
+    /// True while a game the Hub started from `dir` runs. It writes its save database back
+    /// when it exits.
     pub fn is_running(&self, dir: &Path) -> bool {
         self.list()
             .iter()
@@ -75,9 +73,7 @@ pub async fn launch_game(
     let instance = {
         let guard = guard.clone();
         let dir = instance_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || guard.instance_dir(dir))
-            .await
-            .map_err(|e| format!("Task failed: {e}"))??
+        blocking(move || guard.instance_dir(dir)).await?
     };
     let path = instance.join(GAME_BINARY);
     let full_path = if cfg!(windows) {
@@ -85,10 +81,6 @@ pub async fn launch_game(
     } else {
         path
     };
-    let dir = full_path
-        .parent()
-        .ok_or("Failed to extract directory from path")?
-        .to_path_buf();
 
     // Release zips are packed on a Windows CI runner, which does not store the unix
     // execute bit, so the extracted game binary is not executable
@@ -104,15 +96,15 @@ pub async fn launch_game(
 
     // stderr captured for the early-exit report
     let mut command = Command::new(&full_path);
-    command.current_dir(&dir).stderr(Stdio::piped());
+    command.current_dir(&instance).stderr(Stdio::piped());
     #[cfg(target_os = "linux")]
     {
-        let mut changes = crate::procs::game_env(&crate::procs::utf8_env(), &dir.to_string_lossy());
+        let mut changes = crate::procs::game_env(&crate::procs::utf8_env(), &instance.to_string_lossy());
         // a library path that is not valid UTF-8 is extended as it is
         if let Some(raw) = crate::procs::non_utf8_var("LD_LIBRARY_PATH") {
             changes.retain(|(key, _)| key != "LD_LIBRARY_PATH");
             let rest = crate::procs::without_appimage_entries(&raw);
-            let mut path = dir.as_os_str().to_os_string();
+            let mut path = instance.as_os_str().to_os_string();
             // an empty entry would mean the current folder
             if !rest.is_empty() {
                 path.push(":");
@@ -133,9 +125,7 @@ pub async fn launch_game(
     let games = games.clone();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        // Read in a thread of its own: the game is over when it exits, which is not when
-        // its error output closes. A program it started (a file manager it opened a folder
-        // in) keeps that open.
+        // in its own thread: a program the game started can keep the output open
         let kept = Arc::new(Mutex::new(Vec::<u8>::new()));
         let drained = child.stderr.take().map(|mut stream| {
             let kept = kept.clone();
@@ -212,22 +202,19 @@ pub async fn launch_game(
     Ok(())
 }
 
-/// Extracts an archive `download::download_file` placed in a temporary folder of the Hub,
-/// next to itself, and returns the archive's top folder. Entries that would land outside
-/// the folder are refused. `on_progress` gets the whole percentage as it changes.
-pub async fn unzip_and_get_first_folder(
-    guard: &Guard,
+/// Extracts an archive next to itself, in a new folder of its own, and returns the archive's
+/// top folder. Entries that would land outside the folder are refused. `on_progress` gets the
+/// whole percentage as it changes.
+pub(crate) async fn unzip_and_get_first_folder(
     jobs: &Jobs,
     job: Option<&str>,
     zip_path: &Path,
     on_progress: impl Fn(f64) + Send + 'static,
 ) -> Result<PathBuf> {
-    // the archive is extracted next to itself, so only one the Hub downloaded into a
-    // temporary folder of its own (see archive_to_extract)
-    let zip_path = crate::download::archive_to_extract(guard, zip_path).map_err(|e| format!("ERR: {}", e))?;
+    let zip_path = zip_path.to_path_buf();
     let cancel = jobs.token(job);
 
-    let extracted: std::result::Result<PathBuf, String> = tokio::task::spawn_blocking(move || {
+    blocking(move || {
         let file = File::open(&zip_path).map_err(|err| format!("ERR: Failed to open zip file: {}", err))?;
         let mut archive =
             ZipArchive::new(BufReader::new(file)).map_err(|err| format!("ERR: Failed to read zip archive: {}", err))?;
@@ -249,9 +236,7 @@ pub async fn unzip_and_get_first_folder(
                 .map_err(|err| format!("ERR: Failed to read file in archive: {}", err))?;
             let is_dir = file.name().ends_with('/');
 
-            // Refuse entries that escape the extraction folder. `enclosed_name` rejects
-            // absolute paths and any "..", which a crafted or corrupted archive could
-            // otherwise use to write anywhere the user can write.
+            // `enclosed_name` rejects absolute paths and any ".."
             let relative = match file.enclosed_name() {
                 Some(name) => name,
                 None => {
@@ -263,8 +248,7 @@ pub async fn unzip_and_get_first_folder(
             };
             let out_path = zip_parent_dir.join(&relative);
 
-            // The archive's top folder, taken from the first entry that sits in a folder.
-            // Many zip tools write no entries for folders themselves.
+            // from the first entry in a folder: many zip tools write no folder entries
             if first_folder.is_none() {
                 let mut parts = relative.components();
                 if let Some(std::path::Component::Normal(top)) = parts.next() {
@@ -283,8 +267,7 @@ pub async fn unzip_and_get_first_folder(
                         .map_err(|err| format!("ERR: Failed to create parent directory: {}", err))?;
                 }
 
-                // Buffered, and never over an existing file: the folder is a fresh one, and
-                // nothing in it is to be replaced.
+                // never over an existing file: the folder is a new one
                 let created = std::fs::OpenOptions::new().write(true).create_new(true).open(&out_path);
                 let mut out_file = std::io::BufWriter::with_capacity(
                     crate::library::COPY_BUFFER,
@@ -312,34 +295,24 @@ pub async fn unzip_and_get_first_folder(
             }
         }
 
-        let first_folder = first_folder.ok_or_else(|| "ERR: No folder found in the ZIP archive".to_string())?;
-        // the one folder that may then be moved into a build folder (fsops.rs)
-        crate::download::remember_extracted(&first_folder);
-        Ok(first_folder)
+        first_folder.ok_or_else(|| "ERR: No folder found in the ZIP archive".to_string())
     })
     .await
-    .map_err(|err| format!("ERR: Task failed: {}", err))?;
-    Ok(extracted?)
 }
 
-/// Opens a folder in the system file manager. Only folders: handing a file to the system
-/// opener runs it when it is a program. The log folder may be opened too.
-pub fn open_folder(guard: &Guard, log_dir: Option<&Path>, path: &Path) -> Result<()> {
-    let is_log_dir = log_dir.is_some_and(|d| crate::migrate::is_same_dir(d, path));
-    if !is_log_dir {
-        guard.checked(path)?;
-    }
-    if !path.is_dir() {
-        return Err(format!("{} is not a folder", path.display()).into());
-    }
-    open::that_detached(path).map_err(|e| e.to_string().into())
-}
-
-/// [`open_folder`] on the blocking pool.
-pub async fn open_folder_async(guard: Guard, log_dir: Option<PathBuf>, path: PathBuf) -> Result<()> {
-    tokio::task::spawn_blocking(move || open_folder(&guard, log_dir.as_deref(), &path))
-        .await
-        .map_err(|e| format!("Task failed: {e}"))?
+/// Opens a folder in the system file manager: a managed one, or the log folder.
+// only folders: the system opener runs a file that is a program
+pub async fn open_folder(guard: Guard, log_dir: Option<PathBuf>, path: PathBuf) -> Result<()> {
+    blocking(move || {
+        if !log_dir.is_some_and(|d| crate::migrate::is_same_dir(&d, &path)) {
+            guard.checked(&path)?;
+        }
+        if !path.is_dir() {
+            return Err(format!("{} is not a folder", path.display()));
+        }
+        open::that_detached(path).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// `<instance>/docs/index.html` when it is a plain file; None when the instance ships no docs.
@@ -352,27 +325,13 @@ pub fn docs_index(guard: &Guard, instance_dir: &Path) -> Result<Option<PathBuf>>
     }
 }
 
-/// Opens an instance's docs page found by [`docs_index`] in the browser.
-pub fn open_docs(guard: &Guard, index: &Path) -> Result<()> {
-    let instance = index
-        .parent()
-        .filter(|docs| docs.file_name().is_some_and(|name| name == "docs"))
-        .and_then(Path::parent);
-    let found = match instance {
-        Some(instance) if index.file_name().is_some_and(|name| name == "index.html") => docs_index(guard, instance)?,
-        _ => None,
-    };
-    let Some(index) = found else {
-        return Err(format!("{} is not a docs page", index.display()).into());
-    };
-    open::that_detached(&index).map_err(|e| e.to_string().into())
-}
-
-/// [`open_docs`] on the blocking pool.
-pub async fn open_docs_async(guard: Guard, index: PathBuf) -> Result<()> {
-    tokio::task::spawn_blocking(move || open_docs(&guard, &index))
-        .await
-        .map_err(|e| format!("Task failed: {e}"))?
+/// Opens an instance's docs page in the browser.
+pub async fn open_docs(guard: Guard, instance_dir: PathBuf) -> Result<()> {
+    blocking(move || match docs_index(&guard, &instance_dir)? {
+        Some(index) => open::that_detached(index).map_err(|e| e.to_string()),
+        None => Err(format!("{} has no docs page", instance_dir.display())),
+    })
+    .await
 }
 
 /// Opens a web link in the browser. Only https links.
@@ -389,18 +348,14 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    #[test]
-    fn a_game_outside_the_instances_is_never_launched() {
+    #[tokio::test]
+    async fn a_game_outside_the_instances_is_never_launched() {
         let (guard, _hub) = crate::guard::test_guard();
         let games = RunningGames::default();
         let elsewhere = tempfile::tempdir().unwrap();
         guard.allow_for_test(elsewhere.path());
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let refused = runtime.block_on(launch_game(&guard, &games, elsewhere.path(), |_| {}));
-        assert!(refused
-            .unwrap_err()
-            .to_string()
-            .contains("is not one of the Hub's instances"));
+        let refused = launch_game(&guard, &games, elsewhere.path(), |_| {}).await.unwrap_err();
+        assert!(refused.to_string().contains("is not one of the Hub's instances"));
         assert!(!games.is_running(elsewhere.path()));
     }
 
@@ -411,34 +366,16 @@ mod tests {
         assert!(open_url("not a url").is_err());
     }
 
-    #[test]
-    fn a_file_is_never_opened_as_a_folder() {
-        let (guard, _hub) = crate::guard::test_guard();
-        let songs = guard.paths().global_songs().unwrap();
-        std::fs::create_dir_all(&songs).unwrap();
-        std::fs::write(songs.join("run.exe"), "x").unwrap();
-        assert!(open_folder(&guard, None, &songs.join("run.exe")).is_err());
-        let elsewhere = tempfile::tempdir().unwrap();
-        assert!(open_folder(&guard, None, elsewhere.path()).is_err());
-    }
-
     #[tokio::test]
-    async fn the_async_openers_keep_the_checks() {
+    async fn a_file_or_a_folder_elsewhere_is_never_opened() {
         let (guard, _hub) = crate::guard::test_guard();
         let songs = guard.paths().global_songs().unwrap();
         std::fs::create_dir_all(&songs).unwrap();
         std::fs::write(songs.join("run.exe"), "x").unwrap();
-        assert!(open_folder_async(guard.clone(), None, songs.join("run.exe"))
-            .await
-            .is_err());
         let elsewhere = tempfile::tempdir().unwrap();
-        assert!(open_folder_async(guard.clone(), None, elsewhere.path().to_path_buf())
-            .await
-            .is_err());
-        std::fs::create_dir_all(elsewhere.path().join("docs")).unwrap();
-        std::fs::write(elsewhere.path().join("docs").join("index.html"), "x").unwrap();
-        let index = elsewhere.path().join("docs").join("index.html");
-        assert!(open_docs_async(guard, index).await.is_err());
+        for path in [songs.join("run.exe"), elsewhere.path().to_path_buf()] {
+            assert!(open_folder(guard.clone(), None, path).await.is_err());
+        }
     }
 
     #[test]
@@ -463,21 +400,17 @@ mod tests {
         assert!(docs_index(&guard, elsewhere.path()).is_err());
     }
 
-    #[test]
-    fn only_an_instance_docs_page_opens() {
+    #[tokio::test]
+    async fn docs_open_only_when_an_instance_ships_them() {
         let (guard, _hub) = crate::guard::test_guard();
         let game = guard.paths().legacy_instance().unwrap();
-        std::fs::create_dir_all(game.join("docs")).unwrap();
-        std::fs::write(game.join("run.html"), "x").unwrap();
-        std::fs::write(game.join("docs").join("other.html"), "x").unwrap();
-        // the checks fail before anything opens
-        assert!(open_docs(&guard, &game.join("run.html")).is_err());
-        assert!(open_docs(&guard, &game.join("docs").join("other.html")).is_err());
-        assert!(open_docs(&guard, &game.join("docs").join("index.html")).is_err());
+        std::fs::create_dir_all(&game).unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(elsewhere.path().join("docs")).unwrap();
         std::fs::write(elsewhere.path().join("docs").join("index.html"), "x").unwrap();
-        assert!(open_docs(&guard, &elsewhere.path().join("docs").join("index.html")).is_err());
+        for dir in [game, elsewhere.path().to_path_buf()] {
+            assert!(open_docs(guard.clone(), dir).await.is_err());
+        }
     }
 
     fn zip_with(path: &Path, files: &[(&str, &str)]) {
@@ -490,17 +423,10 @@ mod tests {
         zip.finish().unwrap();
     }
 
-    #[test]
-    fn a_downloaded_archive_is_extracted_beside_itself() {
-        let (guard, _hub) = crate::guard::test_guard();
-        let jobs = Jobs::default();
-        let folder = guard
-            .paths()
-            .tmp_dir()
-            .unwrap()
-            .join("0f8fad5b-d9cb-469f-a165-70867728950e");
-        std::fs::create_dir_all(&folder).unwrap();
-        let zip = folder.join("OpenTaiko.zip");
+    #[tokio::test]
+    async fn an_archive_is_extracted_beside_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("OpenTaiko.zip");
         // no folder entry of its own, as many zip tools write them
         zip_with(
             &zip,
@@ -509,36 +435,28 @@ mod tests {
                 ("OpenTaiko.Win/Songs/a.tja", "x"),
             ],
         );
-        crate::download::remember_downloaded_for_test(&zip);
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let jobs = Jobs::default();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
-        let top = runtime
-            .block_on(unzip_and_get_first_folder(&guard, &jobs, None, &zip, move |p| {
-                sink.lock().unwrap().push(p)
-            }))
+        let top = unzip_and_get_first_folder(&jobs, None, &zip, move |p| sink.lock().unwrap().push(p))
+            .await
             .unwrap();
-        assert_eq!(top, folder.join("OpenTaiko.Win"));
+        assert_eq!(top, tmp.path().join("OpenTaiko.Win"));
         assert!(top.join("Songs").join("a.tja").is_file());
         assert_eq!(seen.lock().unwrap().last(), Some(&100.0));
-        // once only
-        assert!(runtime
-            .block_on(unzip_and_get_first_folder(&guard, &jobs, None, &zip, |_| {}))
-            .is_err());
+        // never over what is there
+        assert!(unzip_and_get_first_folder(&jobs, None, &zip, |_| {}).await.is_err());
     }
 
-    #[test]
-    fn an_entry_that_escapes_is_refused() {
-        let (guard, _hub) = crate::guard::test_guard();
-        let jobs = Jobs::default();
-        let folder = guard.paths().tmp_dir().unwrap().join("1a2b3c4d");
+    #[tokio::test]
+    async fn an_entry_that_escapes_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("hub").join("tmp");
         std::fs::create_dir_all(&folder).unwrap();
         let zip = folder.join("src.zip");
         zip_with(&zip, &[("../../evil.txt", "x")]);
-        crate::download::remember_downloaded_for_test(&zip);
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let refused = runtime.block_on(unzip_and_get_first_folder(&guard, &jobs, None, &zip, |_| {}));
+        let refused = unzip_and_get_first_folder(&Jobs::default(), None, &zip, |_| {}).await;
         assert!(refused.unwrap_err().to_string().contains("escapes"));
-        assert!(!folder.parent().unwrap().parent().unwrap().join("evil.txt").exists());
+        assert!(!tmp.path().join("evil.txt").exists());
     }
 }

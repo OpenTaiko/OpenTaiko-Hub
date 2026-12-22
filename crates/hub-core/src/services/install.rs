@@ -5,16 +5,17 @@ use std::sync::Arc;
 
 use hub_model::builds::{experimental_options, latest_release_url, recent_releases_url, release_by_tag_url};
 use hub_model::install::game_executable;
-pub use hub_model::install::{InstallStage, ZipOptions};
+pub use hub_model::install::InstallStage;
 use hub_model::paths::BuildTarget;
 use hub_model::types::{GitHubAsset, GitHubRelease, HubOs};
 use hub_model::validate::{valid_release, valid_release_list};
 use serde_json::Value;
 
-use crate::download::{download_file, fetch_cached, ProgressFn, ProgressPayload};
+use crate::download::{download_file, fetch_cached, ProgressFn, ProgressPayload, DEFAULT_ATTEMPTS};
 use crate::guard::Guard;
 use crate::instances::{BuildChannel, BuildOption, ExperimentalBuild, Instance};
 use crate::jobs::Jobs;
+use crate::writes::write_version_json;
 use crate::{Error, Result};
 
 /// What an install reports as it goes.
@@ -26,6 +27,9 @@ pub enum InstallEvent {
 }
 
 pub type InstallEventFn = Arc<dyn Fn(InstallEvent) + Send + Sync>;
+
+/// Percent of a download, None while it is unknown.
+pub type DownloadPercentFn = Arc<dyn Fn(&ProgressPayload) -> Option<f64> + Send + Sync>;
 
 /// Why an install or a build did not finish.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -90,9 +94,7 @@ pub fn picked_channel(option: &BuildOption) -> BuildChannel {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Releases
-// ---------------------------------------------------------------------------------------
+// -- releases
 
 async fn fetch_json(cache_dir: &Path, url: &str, current: bool) -> Result<Value> {
     let bytes = fetch_cached(cache_dir, url, current).await?;
@@ -104,7 +106,7 @@ fn parse_json(url: &str, bytes: &[u8]) -> Result<Value> {
 }
 
 fn release_of(raw: &Value) -> Result<GitHubRelease> {
-    valid_release(raw).map_err(|e| Error::from(e.to_string()))
+    Ok(valid_release(raw)?)
 }
 
 /// The game's latest stable release. `cache_dir` is `HubPaths::cache_dir`.
@@ -113,7 +115,7 @@ pub async fn fetch_latest_release(cache_dir: &Path) -> Result<GitHubRelease> {
 }
 
 /// One release of the game by its tag.
-pub async fn fetch_release_by_tag(cache_dir: &Path, tag: &str) -> Result<GitHubRelease> {
+async fn fetch_release_by_tag(cache_dir: &Path, tag: &str) -> Result<GitHubRelease> {
     release_of(&fetch_json(cache_dir, &release_by_tag_url(tag), false).await?)
 }
 
@@ -122,7 +124,7 @@ pub async fn fetch_release_by_tag(cache_dir: &Path, tag: &str) -> Result<GitHubR
 pub async fn fetch_experimental_options(cache_dir: &Path, latest_tag: Option<&str>) -> Vec<BuildOption> {
     let releases = fetch_json(cache_dir, &recent_releases_url(), false)
         .await
-        .and_then(|raw| valid_release_list(&raw).map_err(|e| Error::from(e.to_string())));
+        .and_then(|raw| Ok(valid_release_list(&raw)?));
     options_from(latest_tag, releases)
 }
 
@@ -134,7 +136,7 @@ fn options_from(latest_tag: Option<&str>, releases: Result<Vec<GitHubRelease>>) 
 }
 
 /// The release's download for `target`. Releases exist for Windows and Linux x64 only.
-pub fn find_asset<'a>(release: &'a GitHubRelease, target: &BuildTarget) -> Result<&'a GitHubAsset, InstallError> {
+fn find_asset<'a>(release: &'a GitHubRelease, target: &BuildTarget) -> Result<&'a GitHubAsset, InstallError> {
     release
         .assets
         .iter()
@@ -144,57 +146,48 @@ pub fn find_asset<'a>(release: &'a GitHubRelease, target: &BuildTarget) -> Resul
         })
 }
 
-// ---------------------------------------------------------------------------------------
-// Steps
-// ---------------------------------------------------------------------------------------
+// -- steps
 
-/// True when the instance holds the game executable; a missing one means an interrupted
-/// install or a broken build.
-pub async fn is_install_complete(instance_dir: &Path, os: HubOs) -> bool {
-    tokio::fs::try_exists(instance_dir.join(game_executable(os)))
-        .await
-        .unwrap_or(false)
-}
-
+/// Fails when the game executable is missing: an interrupted install or a broken build.
 pub async fn verify_install(instance_dir: &Path, os: HubOs) -> Result<(), InstallError> {
-    if is_install_complete(instance_dir, os).await {
-        Ok(())
-    } else {
-        Err(InstallError::Incomplete)
-    }
-}
-
-/// version.json, read by Hub versions before 0.2. Best-effort: a failure is logged.
-pub async fn write_version_json(guard: &Guard, instance_dir: &Path, version: Option<String>, os: HubOs) {
-    if let Err(e) = crate::writes::write_version_json(guard, instance_dir, version, os.as_str().to_string()).await {
-        log::error!("Failed to write version.json: {e}");
+    match tokio::fs::try_exists(instance_dir.join(game_executable(os))).await {
+        Ok(true) => Ok(()),
+        _ => Err(InstallError::Incomplete),
     }
 }
 
 /// Percent of a download, None when the server announced no size.
-pub fn download_percent(progress: &ProgressPayload) -> Option<f64> {
-    (progress.total > 0).then(|| 100.0 * progress.progress_total as f64 / progress.total as f64)
+pub(super) fn download_percent(progress: &ProgressPayload) -> Option<f64> {
+    (progress.total > 0).then(|| super::percent_of(progress.received as f64, progress.total as f64))
 }
 
-/// Downloads a zip and merges its content into `dest` through a temporary folder of the
-/// Hub's. Fails with `Error::Cancelled` when `job` was cancelled before the files started
-/// moving (the `Install` stage). Game releases and skin packages both install through here.
-pub async fn install_zip(
+/// What a zip holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Package {
+    /// A game release: one top folder, whose own songs are left out.
+    Game,
+    /// A skin: its files at the root.
+    Skin,
+}
+
+/// Downloads a zip and merges its content into `dest` through a new temporary folder of the
+/// Hub's. A cancel counts until the files start moving (the `Install` stage).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn install_zip(
     guard: &Guard,
     jobs: &Jobs,
-    job: &str,
+    job: Option<&str>,
     url: &str,
     dest: &Path,
-    options: ZipOptions,
+    package: Package,
+    percent: DownloadPercentFn,
     on_event: &InstallEventFn,
 ) -> Result<()> {
-    let tmp_dir = guard.checked(
-        guard
-            .paths()
-            .require_root()?
-            .join("tmp")
-            .join(uuid::Uuid::new_v4().to_string()),
-    )?;
+    let tmp_dir = guard
+        .paths()
+        .require_root()?
+        .join("tmp")
+        .join(uuid::Uuid::new_v4().to_string());
     tokio::fs::create_dir_all(&tmp_dir)
         .await
         .map_err(|e| format!("Could not create {}: {e}", tmp_dir.display()))?;
@@ -202,33 +195,30 @@ pub async fn install_zip(
     let installed = async {
         on_event(InstallEvent::Stage(InstallStage::Download));
         let events = on_event.clone();
-        let progress: ProgressFn =
-            Arc::new(move |p: ProgressPayload| events(InstallEvent::Progress(download_percent(&p))));
-        download_file(guard, jobs, Some(job), url, &zip_path, None, progress).await?;
-        install_downloaded(guard, jobs, job, &tmp_dir, &zip_path, dest, options, on_event).await
+        let progress: ProgressFn = Arc::new(move |p| events(InstallEvent::Progress(percent(&p))));
+        download_file(guard, jobs, job, url, &zip_path, DEFAULT_ATTEMPTS, progress).await?;
+        install_downloaded(guard, jobs, job, &zip_path, dest, package, on_event).await
     }
     .await;
-    // already gone after a flat archive's move
+    // already gone after a skin's move
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     installed
 }
 
-/// The steps of `install_zip` after the download.
-#[allow(clippy::too_many_arguments)]
+/// The steps of `install_zip` after the download; `zip_path` is alone in its folder.
 async fn install_downloaded(
     guard: &Guard,
     jobs: &Jobs,
-    job: &str,
-    tmp_dir: &Path,
+    job: Option<&str>,
     zip_path: &Path,
     dest: &Path,
-    options: ZipOptions,
+    package: Package,
     on_event: &InstallEventFn,
 ) -> Result<()> {
     on_event(InstallEvent::Stage(InstallStage::Extract));
     on_event(InstallEvent::Progress(None));
     let events = on_event.clone();
-    let top = crate::game::unzip_and_get_first_folder(guard, jobs, Some(job), zip_path, move |percent| {
+    let top = crate::game::unzip_and_get_first_folder(jobs, job, zip_path, move |percent| {
         events(InstallEvent::Progress(Some(percent)))
     })
     .await?;
@@ -238,25 +228,14 @@ async fn install_downloaded(
     tokio::fs::remove_file(zip_path)
         .await
         .map_err(|e| format!("Could not remove {}: {e}", zip_path.display()))?;
-    // a flat archive's files are the extraction folder's own content
-    let source: PathBuf = if options.flat { tmp_dir.to_path_buf() } else { top };
-    if options.strip_songs {
-        crate::migrate::strip_song_content(guard, &source.join("Songs")).await?;
-    }
+    let source: PathBuf = match package {
+        Package::Game => {
+            crate::migrate::strip_song_content(guard, &top.join("Songs")).await?;
+            top
+        }
+        Package::Skin => zip_path.parent().unwrap_or(zip_path).to_path_buf(),
+    };
     crate::fsops::merge_move_dir(guard, jobs, &source, dest).await
-}
-
-/// A release zip into an instance folder, without the build's own songs, then checked.
-pub async fn download_and_install_zip(
-    guard: &Guard,
-    jobs: &Jobs,
-    job: &str,
-    url: &str,
-    instance_dir: &Path,
-    on_event: &InstallEventFn,
-) -> Result<(), InstallError> {
-    install_zip(guard, jobs, job, url, instance_dir, ZipOptions::RELEASE, on_event).await?;
-    verify_install(instance_dir, HubOs::current()).await
 }
 
 /// After a build is in place: links the shared Songs folder and reads the game's version.
@@ -273,13 +252,10 @@ pub async fn finish_install(guard: &Guard, instance_dir: &Path) -> (Option<Strin
     (version, link_error)
 }
 
-// ---------------------------------------------------------------------------------------
-// Flows
-// ---------------------------------------------------------------------------------------
+// -- flows
 
-/// Installs `release` into the instance folder, writes version.json, links the shared
-/// Songs folder and reads the version. The caller then applies the result to the
-/// instance record.
+/// Installs `release` into the instance folder, writes version.json, links the shared Songs
+/// folder and reads the version. The caller applies the result to the instance record.
 pub async fn install_release(
     guard: &Guard,
     jobs: &Jobs,
@@ -289,11 +265,21 @@ pub async fn install_release(
     build: ReleaseBuild,
     on_event: &InstallEventFn,
 ) -> Result<InstalledBuild, InstallError> {
-    let url = find_asset(release, &BuildTarget::current())?
-        .browser_download_url
-        .clone();
+    let url = &find_asset(release, &BuildTarget::current())?.browser_download_url;
     on_event(InstallEvent::Progress(Some(0.0)));
-    download_and_install_zip(guard, jobs, job, &url, instance_dir, on_event).await?;
+    let percent: DownloadPercentFn = Arc::new(download_percent);
+    install_zip(
+        guard,
+        jobs,
+        Some(job),
+        url,
+        instance_dir,
+        Package::Game,
+        percent,
+        on_event,
+    )
+    .await?;
+    verify_install(instance_dir, HubOs::current()).await?;
     let (recorded, channel, experimental) = match build {
         ReleaseBuild::Stable => (release.tag_name.clone(), BuildChannel::Stable, None),
         ReleaseBuild::Prerelease { tag, label } => (
@@ -310,18 +296,6 @@ pub async fn install_release(
         version,
         link_error,
     })
-}
-
-/// The latest stable release (fetched beforehand, see `fetch_latest_release`).
-pub async fn install_stable(
-    guard: &Guard,
-    jobs: &Jobs,
-    job: &str,
-    instance_dir: &Path,
-    latest: &GitHubRelease,
-    on_event: &InstallEventFn,
-) -> Result<InstalledBuild, InstallError> {
-    install_release(guard, jobs, job, instance_dir, latest, ReleaseBuild::Stable, on_event).await
 }
 
 /// A prerelease by its tag, looked up first.
@@ -408,10 +382,9 @@ mod tests {
     #[test]
     fn the_percentage_needs_an_announced_size() {
         let payload = |done, total| ProgressPayload {
-            progress: 0,
-            progress_total: done,
+            received: done,
             total,
-            transfer_speed: 0,
+            per_second: 0,
         };
         assert_eq!(download_percent(&payload(50, 200)), Some(25.0));
         assert_eq!(download_percent(&payload(50, 0)), None);
@@ -465,53 +438,38 @@ mod tests {
         (Arc::new(move |event| sink.lock().unwrap().push(event)), seen)
     }
 
-    /// An instance folder the guard accepts, and a Hub temporary folder holding `zip`.
-    fn setup(files: &[(&str, &str)]) -> (Guard, tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    /// An instance folder the guard accepts, and `files` as a zip in a Hub temporary folder.
+    fn setup(files: &[(&str, &str)]) -> (Guard, tempfile::TempDir, PathBuf, PathBuf) {
         let (guard, hub) = crate::guard::test_guard();
-        let instance = hub
-            .path()
-            .join("hub")
-            .join("OpenTaiko-0f8fad5b-d9cb-469f-a165-70867728950e");
+        let instance = guard.paths().legacy_instance().unwrap();
         std::fs::create_dir_all(&instance).unwrap();
-        guard.register_for_test(&instance);
         let tmp_dir = guard.paths().tmp_dir().unwrap().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let zip = tmp_dir.join("package.zip");
         zip_with(&zip, files);
-        crate::download::remember_downloaded_for_test(&zip);
-        (guard, hub, instance, tmp_dir, zip)
+        (guard, hub, instance, zip)
     }
 
-    #[test]
-    fn a_release_is_installed_without_its_songs() {
+    #[tokio::test]
+    async fn a_release_is_installed_without_its_songs() {
         let exe = game_executable(HubOs::current());
-        let (guard, _hub, instance, tmp_dir, zip) = setup(&[
+        let (guard, _hub, instance, zip) = setup(&[
             (&format!("OpenTaiko.Win.x64/{exe}"), "game"),
             ("OpenTaiko.Win.x64/Songs/01 Pop/Song/song.tja", "chart"),
             ("OpenTaiko.Win.x64/Songs/X1 Favorite/box.def", "box"),
         ]);
         std::fs::write(instance.join("Config.ini"), "kept").unwrap();
-        let jobs = Jobs::default();
         let (events, seen) = recorder();
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        runtime
-            .block_on(install_downloaded(
-                &guard,
-                &jobs,
-                "home",
-                &tmp_dir,
-                &zip,
-                &instance,
-                ZipOptions::RELEASE,
-                &events,
-            ))
+        let jobs = Jobs::default();
+        install_downloaded(&guard, &jobs, Some("home"), &zip, &instance, Package::Game, &events)
+            .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(instance.join(exe)).unwrap(), "game");
         assert_eq!(std::fs::read_to_string(instance.join("Config.ini")).unwrap(), "kept");
         assert!(!instance.join("Songs").join("01 Pop").exists());
         assert!(instance.join("Songs").join("X1 Favorite").join("box.def").is_file());
         assert!(!zip.exists());
-        assert!(runtime.block_on(is_install_complete(&instance, HubOs::current())));
+        assert_eq!(verify_install(&instance, HubOs::current()).await, Ok(()));
         let seen = seen.lock().unwrap();
         let stages: Vec<_> = seen
             .iter()
@@ -528,93 +486,51 @@ mod tests {
         assert!(seen.contains(&InstallEvent::Progress(Some(100.0))));
     }
 
-    #[test]
-    fn a_flat_package_is_installed_from_its_root() {
-        let (guard, _hub, instance, tmp_dir, zip) = setup(&[("System/Skin/a.png", "png"), ("SkinConfig.ini", "ini")]);
+    #[tokio::test]
+    async fn a_skin_package_is_installed_from_its_root() {
+        let (guard, _hub, instance, zip) = setup(&[("System/Skin/a.png", "png"), ("SkinConfig.ini", "ini")]);
         let skin = instance.join("System").join("Mine");
         std::fs::create_dir_all(&skin).unwrap();
-        let jobs = Jobs::default();
         let (events, _) = recorder();
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        runtime
-            .block_on(install_downloaded(
-                &guard,
-                &jobs,
-                "skin",
-                &tmp_dir,
-                &zip,
-                &skin,
-                ZipOptions::SKIN,
-                &events,
-            ))
+        install_downloaded(&guard, &Jobs::default(), None, &zip, &skin, Package::Skin, &events)
+            .await
             .unwrap();
         assert!(skin.join("System").join("Skin").join("a.png").is_file());
         assert!(skin.join("SkinConfig.ini").is_file());
         assert!(!skin.join("package.zip").exists());
     }
 
-    #[test]
-    fn an_install_into_an_unmanaged_folder_is_refused() {
-        let (guard, _hub, _instance, tmp_dir, zip) = setup(&[("OpenTaiko/a.txt", "x")]);
+    #[tokio::test]
+    async fn an_install_into_an_unmanaged_folder_is_refused() {
+        let (guard, _hub, _instance, zip) = setup(&[("OpenTaiko/a.txt", "x")]);
         let elsewhere = tempfile::tempdir().unwrap();
-        let jobs = Jobs::default();
-        let (events, _) = recorder();
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let refused = runtime.block_on(install_downloaded(
-            &guard,
-            &jobs,
-            "home",
-            &tmp_dir,
-            &zip,
-            elsewhere.path(),
-            ZipOptions::RELEASE,
-            &events,
-        ));
+        let (jobs, (events, _)) = (Jobs::default(), recorder());
+        let refused = install_downloaded(&guard, &jobs, None, &zip, elsewhere.path(), Package::Game, &events).await;
         assert!(refused.is_err());
         assert!(!elsewhere.path().join("a.txt").exists());
     }
 
-    #[test]
-    fn a_cancelled_extraction_moves_nothing() {
-        let (guard, _hub, instance, tmp_dir, zip) = setup(&[("OpenTaiko/a.txt", "x")]);
-        let jobs = Jobs::default();
-        let prompt = crate::jobs::ClosePrompt {
-            title: String::new(),
-            message: String::new(),
-            close: String::new(),
-            keep: String::new(),
-        };
-        jobs.begin("home", prompt);
+    #[tokio::test]
+    async fn a_cancelled_extraction_moves_nothing() {
+        let (guard, _hub, instance, zip) = setup(&[("OpenTaiko/a.txt", "x")]);
+        let (jobs, (events, _)) = (Jobs::default(), recorder());
+        jobs.begin("home");
         jobs.cancel("home");
-        let (events, _) = recorder();
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let error = runtime
-            .block_on(install_downloaded(
-                &guard,
-                &jobs,
-                "home",
-                &tmp_dir,
-                &zip,
-                &instance,
-                ZipOptions::RELEASE,
-                &events,
-            ))
+        let error = install_downloaded(&guard, &jobs, Some("home"), &zip, &instance, Package::Game, &events)
+            .await
             .unwrap_err();
         assert!(error.is_cancelled());
         assert!(InstallError::from(error).is_cancelled());
         assert!(!instance.join("a.txt").exists());
     }
 
-    #[test]
-    fn an_install_without_the_game_is_incomplete() {
+    #[tokio::test]
+    async fn an_install_without_the_game_is_incomplete() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        assert_eq!(
-            runtime.block_on(verify_install(dir.path(), HubOs::Win)),
-            Err(InstallError::Incomplete)
-        );
+        let incomplete = Err(InstallError::Incomplete);
+        assert_eq!(verify_install(dir.path(), HubOs::Win).await, incomplete);
         std::fs::write(dir.path().join("OpenTaiko.exe"), "x").unwrap();
-        assert_eq!(runtime.block_on(verify_install(dir.path(), HubOs::Win)), Ok(()));
-        assert!(!runtime.block_on(is_install_complete(dir.path(), HubOs::Linux)));
+        assert_eq!(verify_install(dir.path(), HubOs::Win).await, Ok(()));
+        assert_eq!(verify_install(dir.path(), HubOs::Linux).await, incomplete);
     }
 }
